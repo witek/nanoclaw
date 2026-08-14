@@ -16,5 +16,9 @@
   {
     "name": "zod-to-json-schema",
     "version": "3.22.5"
+  },
+  {
+    "name": "@cocal/google-calendar-mcp",
+    "version": "2.6.2"
   }
 ]
