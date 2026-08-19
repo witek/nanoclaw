@@ -124,7 +124,7 @@ describe('web channel adapter', () => {
     seedAgent('ag-nano', 'Nano');
     seedAgent('ag-scout', 'Scout');
     port = await getFreePort();
-    adapter = createWebAdapter({ port, authToken: null });
+    adapter = createWebAdapter({ port, authToken: null, userId: 'default' });
     setup = makeSetup();
     await adapter.setup(setup);
   });
@@ -207,6 +207,10 @@ describe('web channel adapter', () => {
     expect(calls[0][0]).toBe(first);
     expect(calls[1][0]).toBe(second);
     expect(calls[0][1]).toBeNull(); // no thread ids — the group IS the conversation
+    // One operator, one user id: deriving it per conversation would mint an
+    // unknown sender each time and `strict` would drop every message.
+    expect(calls[0][2].content.senderId).toBe('web:default');
+    expect(calls[1][2].content.senderId).toBe('web:default');
     client.socket.close();
   });
 
@@ -288,7 +292,7 @@ describe('web channel conversation registry', () => {
 
   it('rebuilds conversations from the DB across a restart', async () => {
     const firstPort = await getFreePort();
-    const first = createWebAdapter({ port: firstPort, authToken: null });
+    const first = createWebAdapter({ port: firstPort, authToken: null, userId: 'default' });
     await first.setup(makeSetup());
 
     const { client } = await connected(firstPort);
@@ -297,7 +301,7 @@ describe('web channel conversation registry', () => {
     await first.teardown();
 
     const secondPort = await getFreePort();
-    const second = createWebAdapter({ port: secondPort, authToken: null });
+    const second = createWebAdapter({ port: secondPort, authToken: null, userId: 'default' });
     await second.setup(makeSetup());
 
     const reopened = await connected(secondPort);
@@ -318,7 +322,7 @@ describe('web channel adapter auth', () => {
 
   it('rejects an upgrade without the token and accepts one with it', async () => {
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: 'secret' });
+    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
     await adapter.setup(makeSetup());
 
     await expect(connect(`ws://127.0.0.1:${port}`).open).rejects.toThrow();

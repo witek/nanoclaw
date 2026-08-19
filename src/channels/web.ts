@@ -107,6 +107,13 @@ interface BufferedMessage {
 interface WebAdapterOptions {
   port: number;
   authToken: string | null;
+  /**
+   * Handle half of the operator's user id (`web:<userId>`). Every conversation
+   * carries the SAME sender — whoever can reach the loopback port is the one
+   * operator. Deriving it from the conversation instead would mint a new
+   * unknown user per conversation, which `strict` then drops.
+   */
+  userId: string;
 }
 
 function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
@@ -248,7 +255,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       content: {
         text,
         sender: 'Web',
-        senderId: `web:${conversationId}`,
+        senderId: `web:${opts.userId}`,
       },
       timestamp: new Date().toISOString(),
     };
@@ -440,15 +447,16 @@ function extractText(content: unknown): string {
 
 registerChannelAdapter(CHANNEL, {
   factory: () => {
-    const env = readEnvFile(['WEB_ENABLED', 'WEB_CHANNEL_PORT', 'WEB_AUTH_TOKEN']);
+    const env = readEnvFile(['WEB_ENABLED', 'WEB_CHANNEL_PORT', 'WEB_AUTH_TOKEN', 'WEB_USER_ID']);
     const enabled = process.env.WEB_ENABLED || env.WEB_ENABLED;
     if (!enabled || enabled === 'false') return null;
 
     const portStr = process.env.WEB_CHANNEL_PORT || env.WEB_CHANNEL_PORT || '8767';
     const port = parseInt(portStr, 10);
     const authToken = process.env.WEB_AUTH_TOKEN || env.WEB_AUTH_TOKEN || null;
+    const userId = process.env.WEB_USER_ID || env.WEB_USER_ID || 'default';
 
-    return createWebAdapter({ port, authToken });
+    return createWebAdapter({ port, authToken, userId });
   },
   defaults: WEB_DEFAULTS,
 });
