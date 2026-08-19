@@ -2,17 +2,20 @@
  * Tests for the v2 web channel adapter.
  *
  * Exercises the WebSocket surface (hello / new / message / ack / resume /
- * rename / auth), the per-conversation thread-id split that gives each UI
- * conversation its own session, and the ChannelAdapter lifecycle.
+ * rename / auth), the one-messaging-group-per-conversation model that keeps
+ * conversations isolated and lets each pick its own agent, and the
+ * ChannelAdapter lifecycle. Runs against a real in-memory central DB — the
+ * conversation registry IS the DB, so mocking it would test nothing.
  */
-import fs from 'fs';
 import http from 'http';
-import os from 'os';
-import path from 'path';
 import type { AddressInfo } from 'net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
+import { createAgentGroup } from '../db/agent-groups.js';
+import { closeDb, initTestDb } from '../db/connection.js';
+import { getMessagingGroupAgents, getMessagingGroupsByChannel } from '../db/messaging-groups.js';
+import { runMigrations } from '../db/migrations/index.js';
 import { createWebAdapter } from './web.js';
 import type { ChannelAdapter, ChannelSetup } from './adapter.js';
 
@@ -79,25 +82,34 @@ function connect(url: string): {
   return { socket, open, next };
 }
 
-/** Isolated registry file per test — the adapter is its only writer. */
-function tempStorePath(): string {
-  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'web-channel-')), 'web-conversations.json');
+/** Seed an agent group the conversation can be wired to. */
+function seedAgent(id: string, name: string): void {
+  createAgentGroup({
+    id,
+    name,
+    folder: name.toLowerCase(),
+    agent_provider: null,
+    created_at: new Date().toISOString(),
+  } as Parameters<typeof createAgentGroup>[0]);
 }
 
-/** Open a client, swallow the hello frame, and hand back its conversations. */
+/** Open a client and swallow the hello frame, returning its payload. */
 async function connected(port: number): Promise<{
   client: ReturnType<typeof connect>;
-  conversations: Array<{ id: string; title: string }>;
+  hello: Record<string, unknown>;
 }> {
   const client = connect(`ws://127.0.0.1:${port}`);
   await client.open;
-  const hello = await client.next();
-  return { client, conversations: hello.conversations as Array<{ id: string; title: string }> };
+  return { client, hello: await client.next() };
 }
 
-/** Create a conversation and return its id. */
-async function newConversation(client: ReturnType<typeof connect>, title?: string): Promise<string> {
-  client.socket.send(JSON.stringify({ type: 'new', ...(title ? { title } : {}) }));
+/** Create a conversation on the given agent and return its id. */
+async function newConversation(
+  client: ReturnType<typeof connect>,
+  agentGroupId: string,
+  title?: string,
+): Promise<string> {
+  client.socket.send(JSON.stringify({ type: 'new', agentGroupId, ...(title ? { title } : {}) }));
   const frame = await client.next();
   return (frame.conversation as { id: string }).id;
 }
@@ -106,45 +118,85 @@ describe('web channel adapter', () => {
   let adapter: ChannelAdapter;
   let port: number;
   let setup: ChannelSetup;
-  let storePath: string;
 
   beforeEach(async () => {
+    runMigrations(initTestDb());
+    seedAgent('ag-nano', 'Nano');
+    seedAgent('ag-scout', 'Scout');
     port = await getFreePort();
-    storePath = tempStorePath();
-    adapter = createWebAdapter({ port, authToken: null, platformId: 'default', storePath });
+    adapter = createWebAdapter({ port, authToken: null });
     setup = makeSetup();
     await adapter.setup(setup);
   });
 
   afterEach(async () => {
     await adapter.teardown();
+    closeDb();
   });
 
-  it('declares per-thread sessions so each conversation gets its own', () => {
-    expect(adapter.supportsThreads).toBe(true);
-    expect(adapter.defaults?.dm.sessionMode).toBe('per-thread');
-    expect(adapter.defaults?.dm.threads).toBe(true);
-  });
-
-  it('greets a new client with an empty conversation list', async () => {
-    const { client, conversations } = await connected(port);
-    expect(conversations).toEqual([]);
+  it('offers the available agents and no conversations yet', async () => {
+    const { client, hello } = await connected(port);
+    expect(hello).toMatchObject({ type: 'hello', protocol: 3, conversations: [] });
+    expect(hello.agents).toEqual(
+      expect.arrayContaining([
+        { id: 'ag-nano', name: 'Nano' },
+        { id: 'ag-scout', name: 'Scout' },
+      ]),
+    );
     client.socket.close();
   });
 
-  it('creates a conversation on request', async () => {
+  it('backs each conversation with its own messaging group and wiring', async () => {
     const { client } = await connected(port);
-    client.socket.send(JSON.stringify({ type: 'new', title: 'Deploy notes' }));
+    const id = await newConversation(client, 'ag-nano', 'Deploy notes');
 
-    const frame = await client.next();
-    expect(frame).toMatchObject({ type: 'conversation', conversation: { title: 'Deploy notes' } });
+    const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === id);
+    expect(mg).toMatchObject({ channel_type: 'web', name: 'Deploy notes', is_group: 0 });
+    expect(getMessagingGroupAgents(mg!.id)[0]).toMatchObject({
+      agent_group_id: 'ag-nano',
+      engage_mode: 'pattern',
+    });
     client.socket.close();
   });
 
-  it('routes each conversation as its own thread id', async () => {
+  it('wires different conversations to different agents', async () => {
     const { client } = await connected(port);
-    const first = await newConversation(client);
-    const second = await newConversation(client);
+    const toNano = await newConversation(client, 'ag-nano', 'Ask Nano');
+    const toScout = await newConversation(client, 'ag-scout', 'Ask Scout');
+
+    const wiringFor = (platformId: string) => {
+      const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === platformId)!;
+      return getMessagingGroupAgents(mg.id)[0].agent_group_id;
+    };
+    expect(wiringFor(toNano)).toBe('ag-nano');
+    expect(wiringFor(toScout)).toBe('ag-scout');
+    client.socket.close();
+  });
+
+  it('reports the agent on the conversation so the UI can label it', async () => {
+    const { client } = await connected(port);
+    client.socket.send(JSON.stringify({ type: 'new', agentGroupId: 'ag-scout' }));
+
+    expect(await client.next()).toMatchObject({
+      type: 'conversation',
+      conversation: { agentGroupId: 'ag-scout', agentName: 'Scout' },
+    });
+    client.socket.close();
+  });
+
+  it('refuses a conversation for an unknown agent', async () => {
+    const { client } = await connected(port);
+    client.socket.send(JSON.stringify({ type: 'new', agentGroupId: 'ag-nope' }));
+
+    expect(await client.next()).toMatchObject({ type: 'error' });
+    expect(getMessagingGroupsByChannel('web')).toEqual([]);
+    client.socket.close();
+  });
+
+  it('routes each conversation on its own platform id', async () => {
+    const { client } = await connected(port);
+    const first = await newConversation(client, 'ag-nano');
+    const second = await newConversation(client, 'ag-scout');
 
     client.socket.send(JSON.stringify({ type: 'message', conversationId: first, text: 'one' }));
     await client.next(); // ack
@@ -152,9 +204,9 @@ describe('web channel adapter', () => {
     await client.next(); // ack
 
     const calls = (setup.onInbound as ReturnType<typeof vi.fn>).mock.calls;
-    expect(calls[0][1]).toBe(first);
-    expect(calls[1][1]).toBe(second);
-    expect(first).not.toBe(second);
+    expect(calls[0][0]).toBe(first);
+    expect(calls[1][0]).toBe(second);
+    expect(calls[0][1]).toBeNull(); // no thread ids — the group IS the conversation
     client.socket.close();
   });
 
@@ -169,7 +221,7 @@ describe('web channel adapter', () => {
 
   it('rejects an empty message instead of waking the agent', async () => {
     const { client } = await connected(port);
-    const id = await newConversation(client);
+    const id = await newConversation(client, 'ag-nano');
 
     client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: '   ' }));
 
@@ -180,9 +232,9 @@ describe('web channel adapter', () => {
 
   it('pushes a delivered reply tagged with its conversation', async () => {
     const { client } = await connected(port);
-    const id = await newConversation(client);
+    const id = await newConversation(client, 'ag-nano');
 
-    const messageId = await adapter.deliver('default', id, { kind: 'chat', content: { text: 'agent reply' } });
+    const messageId = await adapter.deliver(id, null, { kind: 'chat', content: { text: 'agent reply' } });
 
     expect(messageId).toBeTruthy();
     expect(await client.next()).toMatchObject({ type: 'message', conversationId: id, text: 'agent reply' });
@@ -190,47 +242,33 @@ describe('web channel adapter', () => {
   });
 
   it('ignores delivery to an unknown conversation', async () => {
-    expect(await adapter.deliver('default', 'c-nope', { kind: 'chat', content: { text: 'x' } })).toBeUndefined();
-    expect(await adapter.deliver('default', null, { kind: 'chat', content: { text: 'x' } })).toBeUndefined();
+    expect(await adapter.deliver('c-nope', null, { kind: 'chat', content: { text: 'x' } })).toBeUndefined();
   });
 
   it('replays only the requested conversation', async () => {
     const { client } = await connected(port);
-    const kept = await newConversation(client);
-    const other = await newConversation(client);
+    const kept = await newConversation(client, 'ag-nano');
+    const other = await newConversation(client, 'ag-nano');
 
-    await adapter.deliver('default', kept, { kind: 'chat', content: { text: 'in kept' } });
-    await adapter.deliver('default', other, { kind: 'chat', content: { text: 'in other' } });
+    await adapter.deliver(kept, null, { kind: 'chat', content: { text: 'in kept' } });
+    await adapter.deliver(other, null, { kind: 'chat', content: { text: 'in other' } });
     await client.next(); // live push for kept
     await client.next(); // live push for other
 
     client.socket.send(JSON.stringify({ type: 'resume', conversationId: kept, since: 0 }));
 
-    const replayed = await client.next();
-    expect(replayed).toMatchObject({ type: 'message', conversationId: kept, text: 'in kept' });
+    expect(await client.next()).toMatchObject({ type: 'message', conversationId: kept, text: 'in kept' });
     client.socket.close();
   });
 
-  it('adopts the router-supplied thread title', async () => {
+  it('renames a conversation and persists it to the messaging group', async () => {
     const { client } = await connected(port);
-    const id = await newConversation(client);
-
-    await adapter.setThreadTitle!('default', id, 'Ship the web channel');
-
-    expect(await client.next()).toMatchObject({
-      type: 'conversation',
-      conversation: { id, title: 'Ship the web channel' },
-    });
-    client.socket.close();
-  });
-
-  it('renames a conversation on request', async () => {
-    const { client } = await connected(port);
-    const id = await newConversation(client);
+    const id = await newConversation(client, 'ag-nano');
 
     client.socket.send(JSON.stringify({ type: 'rename', conversationId: id, title: 'Renamed' }));
 
     expect(await client.next()).toMatchObject({ type: 'conversation', conversation: { id, title: 'Renamed' } });
+    expect(getMessagingGroupsByChannel('web').find((m) => m.platform_id === id)?.name).toBe('Renamed');
     client.socket.close();
   });
 
@@ -241,54 +279,53 @@ describe('web channel adapter', () => {
 });
 
 describe('web channel conversation registry', () => {
-  it('survives a restart so the UI keeps its sidebar', async () => {
-    const storePath = tempStorePath();
+  beforeEach(() => {
+    runMigrations(initTestDb());
+    seedAgent('ag-nano', 'Nano');
+  });
+
+  afterEach(() => closeDb());
+
+  it('rebuilds conversations from the DB across a restart', async () => {
     const firstPort = await getFreePort();
-    const first = createWebAdapter({ port: firstPort, authToken: null, platformId: 'default', storePath });
+    const first = createWebAdapter({ port: firstPort, authToken: null });
     await first.setup(makeSetup());
 
     const { client } = await connected(firstPort);
-    const id = await newConversation(client, 'Persisted');
+    const id = await newConversation(client, 'ag-nano', 'Persisted');
     client.socket.close();
     await first.teardown();
 
     const secondPort = await getFreePort();
-    const second = createWebAdapter({ port: secondPort, authToken: null, platformId: 'default', storePath });
+    const second = createWebAdapter({ port: secondPort, authToken: null });
     await second.setup(makeSetup());
 
     const reopened = await connected(secondPort);
-    expect(reopened.conversations).toEqual([expect.objectContaining({ id, title: 'Persisted' })]);
+    expect(reopened.hello.conversations).toEqual([
+      expect.objectContaining({ id, title: 'Persisted', agentGroupId: 'ag-nano', agentName: 'Nano' }),
+    ]);
     reopened.client.socket.close();
     await second.teardown();
-  });
-
-  it('starts empty rather than refusing to boot on a corrupt registry', async () => {
-    const storePath = tempStorePath();
-    fs.writeFileSync(storePath, '{ not json');
-    const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: null, platformId: 'default', storePath });
-
-    await adapter.setup(makeSetup());
-
-    expect(adapter.isConnected()).toBe(true);
-    const { client, conversations } = await connected(port);
-    expect(conversations).toEqual([]);
-    client.socket.close();
-    await adapter.teardown();
   });
 });
 
 describe('web channel adapter auth', () => {
+  beforeEach(() => {
+    runMigrations(initTestDb());
+  });
+
+  afterEach(() => closeDb());
+
   it('rejects an upgrade without the token and accepts one with it', async () => {
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: 'secret', platformId: 'default', storePath: tempStorePath() });
+    const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
 
     await expect(connect(`ws://127.0.0.1:${port}`).open).rejects.toThrow();
 
     const client = connect(`ws://127.0.0.1:${port}/?token=secret`);
     await client.open;
-    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 2 });
+    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 3 });
     client.socket.close();
 
     await adapter.teardown();
