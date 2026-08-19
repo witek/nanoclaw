@@ -1,0 +1,229 @@
+/**
+ * Tests for the web channel's durable transcript reader.
+ *
+ * The point of `readHistory` is that it agrees with what the live stream
+ * showed, so these tests seed session DBs with the noise a real session
+ * accumulates — cross-session echoes, the agent's own reply mirrored back,
+ * undelivered rows, system actions — and assert the projection drops exactly
+ * that and nothing else.
+ */
+import fs from 'fs';
+import path from 'path';
+
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { createAgentGroup } from '../db/agent-groups.js';
+import { closeDb, initTestDb } from '../db/connection.js';
+import { createMessagingGroup } from '../db/messaging-groups.js';
+import { runMigrations } from '../db/migrations/index.js';
+import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../db/schema.js';
+import { createSession } from '../db/sessions.js';
+import { readHistory } from './web-history.js';
+
+const TEST_DIR = '/tmp/nanoclaw-test-web-history';
+const AG = 'ag-web';
+const SESSION = 'sess-web';
+const CONVO = 'c-1';
+const NOW = '2026-08-19T10:00:00.000Z';
+
+vi.mock('../log.js', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+vi.mock('../session-manager.js', () => ({
+  inboundDbPath: (ag: string, s: string) => path.join('/tmp/nanoclaw-test-web-history', ag, s, 'inbound.db'),
+  outboundDbPath: (ag: string, s: string) => path.join('/tmp/nanoclaw-test-web-history', ag, s, 'outbound.db'),
+}));
+
+function sessionPaths(): { inPath: string; outPath: string } {
+  const dir = path.join(TEST_DIR, AG, SESSION);
+  fs.mkdirSync(dir, { recursive: true });
+  return { inPath: path.join(dir, 'inbound.db'), outPath: path.join(dir, 'outbound.db') };
+}
+
+/** Seed both session DBs. `inRows`/`outRows` are [seq, kind, content] tuples. */
+function seedSession(
+  inRows: Array<[number, string, unknown]>,
+  outRows: Array<[number, string, unknown]>,
+  deliveredIds: Array<[string, string | null]> = [],
+): void {
+  const { inPath, outPath } = sessionPaths();
+  const inDb = new Database(inPath);
+  inDb.exec(INBOUND_SCHEMA);
+  for (const [seq, kind, content] of inRows) {
+    inDb
+      .prepare('INSERT INTO messages_in (id, seq, kind, timestamp, content) VALUES (?, ?, ?, ?, ?)')
+      .run(`in-${seq}`, seq, kind, NOW, JSON.stringify(content));
+  }
+  for (const [outId, platformId] of deliveredIds) {
+    inDb
+      .prepare(
+        "INSERT INTO delivered (message_out_id, platform_message_id, status, delivered_at) VALUES (?, ?, 'delivered', ?)",
+      )
+      .run(outId, platformId, NOW);
+  }
+  inDb.close();
+
+  const outDb = new Database(outPath);
+  outDb.exec(OUTBOUND_SCHEMA);
+  for (const [seq, kind, content] of outRows) {
+    outDb
+      .prepare('INSERT INTO messages_out (id, seq, kind, timestamp, content) VALUES (?, ?, ?, ?, ?)')
+      .run(`out-${seq}`, seq, kind, NOW, JSON.stringify(content));
+  }
+  outDb.close();
+}
+
+beforeEach(() => {
+  if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  fs.mkdirSync(TEST_DIR, { recursive: true });
+  runMigrations(initTestDb());
+  createAgentGroup({ id: AG, name: 'Nano', folder: 'nano', agent_provider: null, created_at: NOW });
+  createMessagingGroup({
+    id: 'mg-1',
+    channel_type: 'web',
+    platform_id: CONVO,
+    instance: 'web',
+    name: 'Conversation',
+    is_group: 0,
+    unknown_sender_policy: 'strict',
+    created_at: NOW,
+  });
+  createSession({
+    id: SESSION,
+    agent_group_id: AG,
+    messaging_group_id: 'mg-1',
+    thread_id: null,
+    agent_provider: null,
+    status: 'active',
+    container_status: 'idle',
+    last_active: NOW,
+    created_at: NOW,
+  });
+});
+
+afterEach(() => {
+  closeDb();
+  if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+});
+
+describe('readHistory', () => {
+  it('interleaves both sides by seq, not by table', () => {
+    seedSession(
+      [
+        [2, 'chat', { text: 'first question', sender: 'Web', senderId: 'web:default' }],
+        [4, 'chat', { text: 'second question', sender: 'Web', senderId: 'web:default' }],
+      ],
+      [
+        [3, 'chat', { text: 'first answer' }],
+        [5, 'chat', { text: 'second answer' }],
+      ],
+      [
+        ['out-3', 'web-out-3'],
+        ['out-5', 'web-out-5'],
+      ],
+    );
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns.map((t) => [t.role, t.text])).toEqual([
+      ['user', 'first question'],
+      ['agent', 'first answer'],
+      ['user', 'second question'],
+      ['agent', 'second answer'],
+    ]);
+  });
+
+  it('reuses the id the live frame carried so a client can dedupe', () => {
+    seedSession([], [[3, 'chat', { text: 'hi' }]], [['out-3', 'web-out-1787139552093']]);
+
+    expect(readHistory(CONVO, { limit: 100 }).turns[0]).toMatchObject({
+      id: 'web-out-1787139552093',
+      role: 'agent',
+      seq: 3,
+    });
+  });
+
+  it('drops cross-session echoes and the agent self-echo — they are context, not turns', () => {
+    seedSession(
+      [
+        [2, 'chat', { text: 'typed here', sender: 'Web', senderId: 'web:default' }],
+        [4, 'chat', { text: 'from a sibling', sender: 'Web', senderId: 'web:default', echo: { surface: 'dm-thread' } }],
+        [6, 'chat', { text: 'my own reply', sender: 'Nano', senderId: AG, self: true, echo: { surface: 'dm-thread' } }],
+      ],
+      [],
+    );
+
+    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['typed here']);
+  });
+
+  it('shows only outbound rows the host actually delivered', () => {
+    seedSession(
+      [],
+      [
+        [3, 'chat', { text: 'delivered reply' }],
+        [5, 'chat', { text: 'never delivered' }],
+      ],
+      [['out-3', 'web-out-3']],
+    );
+
+    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['delivered reply']);
+  });
+
+  it('excludes machinery the live stream never showed either', () => {
+    seedSession(
+      [[2, 'system', { text: 'internal wake' }]],
+      [
+        [3, 'system', { action: 'cli_request' }],
+        [5, 'task_log', { text: 'run output' }],
+        [7, 'chat', { text: 'real reply' }],
+      ],
+      [
+        ['out-3', null],
+        ['out-5', null],
+        ['out-7', 'web-out-7'],
+      ],
+    );
+
+    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['real reply']);
+  });
+
+  it('pages backwards from beforeSeq and reports whether more remain', () => {
+    seedSession(
+      [
+        [2, 'chat', { text: 'one' }],
+        [4, 'chat', { text: 'two' }],
+        [6, 'chat', { text: 'three' }],
+      ],
+      [],
+    );
+
+    const latest = readHistory(CONVO, { limit: 2 });
+    expect(latest.turns.map((t) => t.text)).toEqual(['two', 'three']);
+    expect(latest.hasMore).toBe(true);
+
+    const older = readHistory(CONVO, { beforeSeq: latest.turns[0].seq, limit: 2 });
+    expect(older.turns.map((t) => t.text)).toEqual(['one']);
+    expect(older.hasMore).toBe(false);
+  });
+
+  it('returns empty for a conversation that has no session yet', () => {
+    createMessagingGroup({
+      id: 'mg-2',
+      channel_type: 'web',
+      platform_id: 'c-fresh',
+      instance: 'web',
+      name: 'Fresh',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: NOW,
+    });
+
+    expect(readHistory('c-fresh', { limit: 100 })).toEqual({ turns: [], hasMore: false });
+  });
+
+  it('returns empty for an unknown conversation', () => {
+    expect(readHistory('c-nope', { limit: 100 })).toEqual({ turns: [], hasMore: false });
+  });
+});

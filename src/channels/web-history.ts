@@ -1,0 +1,175 @@
+/**
+ * Durable transcript reader for the web channel.
+ *
+ * The session DBs are the authoritative record of a conversation, so `history`
+ * frames are served from them rather than from anything the adapter keeps in
+ * memory. One web conversation is one messaging group wired `session_mode:
+ * 'shared'` with `threads: false`, so it resolves to exactly one session and
+ * therefore one `inbound.db` / `outbound.db` pair.
+ *
+ * ## Why this projects instead of dumping rows
+ *
+ * The session DBs are a log of everything the session touched, not a
+ * transcript. Serving them raw would make history disagree with the live
+ * stream, because the live stream is ALREADY projected: `deliverMessage` in
+ * `src/delivery.ts` returns early — never reaching `adapter.deliver()` — for
+ * `kind: 'system'`, `kind: 'task_log'` and agent-to-agent rows. A client that
+ * scrolled back would see machinery it never saw arrive.
+ *
+ * So the projection is not optional; the only real choice is where its rules
+ * live. Inventing a second rule set here would drift from `delivery.ts`, so
+ * instead both sides read a rule set that already exists as data:
+ *
+ * - **Agent turns** are `messages_out` rows that appear in `delivered` — the
+ *   host's own record of what it handed to this adapter. Nothing to re-derive,
+ *   and `delivered.platform_message_id` is the very id the live frame carried,
+ *   so a client can reconcile history against what it already rendered.
+ * - **Operator turns** are `messages_in` rows this adapter minted. Rows
+ *   carrying `echo` (cross-session-context fan-in) or `self` (the agent's own
+ *   reply mirrored back as context) are context injected for the agent to
+ *   read, not turns anybody typed here, and would render as duplicates.
+ *
+ * Ordering is `seq`, the session-wide monotonic counter: the host writes even
+ * values to `messages_in`, the container odd ones to `messages_out`, and the
+ * two are allocated against `MAX(seq)` across both tables. Interleaving by
+ * `seq` therefore reproduces true conversational order, which sorting on
+ * timestamps across two independently-written files would not.
+ */
+import fs from 'fs';
+
+import Database from 'better-sqlite3';
+
+import { getMessagingGroupsByChannel } from '../db/messaging-groups.js';
+import { findSession } from '../db/sessions.js';
+import { inboundDbPath, outboundDbPath } from '../session-manager.js';
+import { log } from '../log.js';
+
+/** One rendered turn. `seq` is the pagination cursor, `id` the identity. */
+export interface HistoryTurn {
+  id: string;
+  seq: number;
+  role: 'user' | 'agent';
+  text: string;
+  timestamp: number;
+}
+
+export interface HistoryPage {
+  turns: HistoryTurn[];
+  /** True when older turns exist before the first one returned. */
+  hasMore: boolean;
+}
+
+const EMPTY: HistoryPage = { turns: [], hasMore: false };
+
+/** ISO-8601 (how session DBs store time) → epoch ms (what the protocol uses). */
+function toEpochMs(iso: unknown): number {
+  const ms = typeof iso === 'string' ? Date.parse(iso) : NaN;
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function textOf(content: unknown): string {
+  if (content && typeof content === 'object') {
+    const c = content as { text?: unknown };
+    if (typeof c.text === 'string') return c.text;
+  }
+  return '';
+}
+
+function openReadonly(path: string): Database.Database | null {
+  if (!fs.existsSync(path)) return null;
+  return new Database(path, { readonly: true, fileMustExist: true });
+}
+
+/**
+ * Read one conversation's transcript, newest-last, ending before `beforeSeq`.
+ *
+ * `beforeSeq` null means "the most recent page". Paginating backwards (rather
+ * than forwards from a `since`) is what a scrollback UI actually needs, and it
+ * keeps the cursor durable: `seq` survives a host restart, which the epoch-ms
+ * cursor of the old in-memory replay could not.
+ */
+export function readHistory(conversationId: string, opts: { beforeSeq?: number | null; limit: number }): HistoryPage {
+  const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === conversationId);
+  if (!mg) return EMPTY;
+
+  // threads: false, session_mode 'shared' — a conversation has one session.
+  const session = findSession(mg.id, null);
+  if (!session) return EMPTY; // created but never messaged: no session yet
+
+  const inPath = inboundDbPath(session.agent_group_id, session.id);
+  const outPath = outboundDbPath(session.agent_group_id, session.id);
+
+  let inDb: Database.Database | null = null;
+  let outDb: Database.Database | null = null;
+  try {
+    inDb = openReadonly(inPath);
+    outDb = openReadonly(outPath);
+    if (!inDb) return EMPTY;
+
+    const turns: HistoryTurn[] = [];
+
+    // Operator turns. `trigger` is deliberately not filtered on: a message can
+    // be context-only for the agent and still be something the operator typed.
+    for (const row of inDb
+      .prepare("SELECT id, seq, timestamp, content FROM messages_in WHERE kind = 'chat' ORDER BY seq")
+      .all() as Array<{ id: string; seq: number; timestamp: string; content: string }>) {
+      let content: { echo?: unknown; self?: unknown; text?: unknown };
+      try {
+        content = JSON.parse(row.content) as typeof content;
+      } catch {
+        continue;
+      }
+      if (content.echo !== undefined || content.self !== undefined) continue;
+      const text = textOf(content);
+      if (!text) continue;
+      turns.push({ id: row.id, seq: row.seq, role: 'user', text, timestamp: toEpochMs(row.timestamp) });
+    }
+
+    // Agent turns, gated on the host's own delivery record. `delivered` lives
+    // in inbound.db and messages_out in outbound.db — separate files, so this
+    // is a set membership test rather than a join.
+    if (outDb) {
+      const delivered = new Map(
+        (
+          inDb
+            .prepare("SELECT message_out_id, platform_message_id FROM delivered WHERE status = 'delivered'")
+            .all() as Array<{ message_out_id: string; platform_message_id: string | null }>
+        ).map((r) => [r.message_out_id, r.platform_message_id]),
+      );
+      for (const row of outDb
+        .prepare("SELECT id, seq, timestamp, content FROM messages_out WHERE kind = 'chat' ORDER BY seq")
+        .all() as Array<{ id: string; seq: number; timestamp: string; content: string }>) {
+        if (!delivered.has(row.id)) continue;
+        let content: unknown;
+        try {
+          content = JSON.parse(row.content);
+        } catch {
+          continue;
+        }
+        const text = textOf(content);
+        if (!text) continue;
+        // Prefer the id the live frame carried, so a client can dedupe against
+        // what it already rendered; fall back to the row id for older rows.
+        turns.push({
+          id: delivered.get(row.id) ?? row.id,
+          seq: row.seq,
+          role: 'agent',
+          text,
+          timestamp: toEpochMs(row.timestamp),
+        });
+      }
+    }
+
+    turns.sort((a, b) => a.seq - b.seq);
+
+    const cutoff = typeof opts.beforeSeq === 'number' ? turns.filter((t) => t.seq < opts.beforeSeq!) : turns;
+    const page = cutoff.slice(-opts.limit);
+    return { turns: page, hasMore: cutoff.length > page.length };
+  } catch (err) {
+    log.warn('Web history read failed', { err, conversationId, sessionId: session.id });
+    return EMPTY;
+  } finally {
+    inDb?.close();
+    outDb?.close();
+  }
+}

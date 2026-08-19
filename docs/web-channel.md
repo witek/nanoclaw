@@ -6,7 +6,7 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **3**.
+Adapter source: `src/channels/web.ts`. Protocol version: **5**.
 
 ## The one idea you need
 
@@ -47,7 +47,7 @@ because of the loopback bind.
 There is one plain-HTTP route, useful for a pre-flight check or a health badge:
 
 ```
-GET /api/health → { "ok": true, "protocol": 3, "clients": 1, "conversations": 4 }
+GET /api/health → { "ok": true, "protocol": 5, "clients": 1, "conversations": 4 }
 ```
 
 ## Protocol
@@ -62,7 +62,8 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `hello` | `protocol`, `agents`, `conversations` | Immediately on connect, and in reply to `list` |
 | `conversation` | `conversation` | A conversation was created or retitled |
 | `ack` | `id`, `conversationId`, `timestamp` | Your message was accepted for routing |
-| `message` | `id`, `conversationId`, `text`, `timestamp` | An agent reply |
+| `message` | `id`, `conversationId`, `role`, `text`, `timestamp` | A turn in the conversation — `role` is `"user"` or `"agent"` |
+| `history` | `conversationId`, `turns`, `hasMore` | A page of transcript, oldest-first, in reply to `history` |
 | `typing` | `conversationId`, `active`, `status?` | The agent is working |
 | `error` | `error`, `conversationId?` | A frame was rejected |
 
@@ -73,7 +74,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `new` | `agentGroupId`, `title?` | Creates a conversation. Title defaults to `"New conversation"` |
 | `message` | `conversationId`, `text` | `conversationId` must already exist |
 | `rename` | `conversationId`, `title` | Persists to the messaging group |
-| `resume` | `conversationId`, `since` | Replays buffered replies newer than `since` (epoch ms) |
+| `history` | `conversationId`, `beforeSeq?`, `limit?` | A page of transcript ending before `beforeSeq`. Omit `beforeSeq` for the most recent page. `limit` defaults to 100, capped at 500 |
 | `list` | — | Re-sends a `hello` frame |
 
 ### Shapes
@@ -82,7 +83,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 // hello
 {
   "type": "hello",
-  "protocol": 3,
+  "protocol": 5,
   "agents": [ { "id": "ag-1786727838061-xmi3e4", "name": "Nano" } ],
   "conversations": [
     {
@@ -99,6 +100,19 @@ All frames are JSON text. Every frame that concerns a conversation carries
 `conversation` frames wrap a single object of that same conversation shape
 under a `conversation` key.
 
+```jsonc
+// history — oldest-first, ready to prepend to your rendered list
+{
+  "type": "history",
+  "conversationId": "c-1787139552093-ymww7d",
+  "turns": [
+    { "id": "web-1787139560000", "seq": 2, "role": "user",  "text": "deploy status?", "timestamp": 1787139560000 },
+    { "id": "web-out-1787139571000", "seq": 3, "role": "agent", "text": "All green.", "timestamp": 1787139571000 }
+  ],
+  "hasMore": false   // false = you have reached the start of the conversation
+}
+```
+
 ## The flow
 
 ```
@@ -109,10 +123,19 @@ new { agentGroupId, title }
   └─ conversation { … }                     append to sidebar, select it
 
 message { conversationId, text }
-  ├─ ack { id, conversationId }             mark the bubble as sent
-  ├─ typing { conversationId, active }      show the indicator
-  └─ message { conversationId, text }       render the reply
+  ├─ ack { id, conversationId }                     mark the bubble as sent
+  ├─ message { conversationId, role: "user" }       your own turn, echoed back
+  ├─ typing { conversationId, active }              show the indicator
+  └─ message { conversationId, role: "agent" }      render the reply
 ```
+
+**The stream carries both sides.** Every turn — yours and the agent's — arrives
+as a `message` frame tagged with `role`, so the transcript can be rendered from
+the stream alone. Your own turn comes back with the same `id` the `ack` carried,
+right after it; render from the echo rather than from optimistic local state and
+every open tab stays in sync with what you typed in one of them. (If you do keep
+an optimistic bubble, dedupe on that `id`.) Nothing is retained in the adapter —
+the durable copy is the session database, which `history` serves.
 
 Replies take as long as the agent takes — seconds to minutes. There is no
 timeout in the protocol; drive the UI off `typing` and `message`.
@@ -130,15 +153,23 @@ the other tab. This is deliberate — one operator, several views — so render
 from the frames rather than from local optimistic state, and your tabs stay in
 sync for free.
 
+**`seq` is the cursor, `id` is the identity.** `seq` is NanoClaw's session-wide
+message counter (host writes even values, the agent odd ones), so ordering by it
+reproduces true conversational order and it stays a valid cursor across
+restarts. Live `message` frames carry no `seq` — the host assigns it after the
+frame goes out — so page with `seq` and deduplicate with `id`.
+
 **There is no `ack` for `new`, `rename` or `list`.** The `conversation` /
 `hello` frame *is* the acknowledgement. On failure you get an `error` instead,
 so key any pending-create UI off whichever arrives.
 
-**`resume` replays a cap of 200 replies per conversation, in memory.** It is a
-reconnect-redraw aid, not history: it holds only agent replies (never your own
-messages), and it is empty after a host restart. Persist the transcript
-client-side if you want history to survive. The authoritative record lives in
-NanoClaw's per-session databases, which this protocol does not expose.
+**`history` is a projection, not a database dump.** It shows what the live
+stream showed: the operator's turns and the agent replies NanoClaw actually
+delivered. System actions, task logs, agent-to-agent traffic, undelivered rows,
+and context injected for the agent to read (cross-session echoes, the agent's
+own reply mirrored back) are all excluded — they never arrived as `message`
+frames either, so including them would make scrollback disagree with what you
+watched happen.
 
 **A conversation cannot be deleted.** Once it has a session, its messaging
 group is referenced by a foreign key and deletion fails. There is no `delete`
@@ -164,8 +195,8 @@ the failure belongs to a conversation. The exact strings:
 | `unknown agentGroupId — pick one from hello.agents` | `new` with a bad agent |
 | `conversation could not be created` | The messaging group write failed |
 | `unknown conversationId — send { type: "new" } first` | `message` for a conversation that does not exist |
-| `unknown conversationId` | `rename` for a conversation that does not exist |
-| `conversationId required` | `resume` without one |
+| `unknown conversationId` | `rename` or `history` for a conversation that does not exist |
+
 | `text required` | `message` with empty/whitespace text |
 | `title required` | `rename` with empty/whitespace title |
 | `delivery to agent failed` | The router threw; the message was not routed |
@@ -177,11 +208,14 @@ The adapter holds no per-connection state, so reconnecting is cheap:
 1. Dial the socket again with the token.
 2. Take the fresh `hello` as truth for the sidebar and agent list — conversations
    may have been created or renamed while you were away.
-3. For the visible conversation, send `resume` with the `timestamp` of the last
-   `message` you rendered.
+3. For the visible conversation, send `history` with no `beforeSeq` to get the
+   most recent page, and reconcile against what you already rendered by `id` —
+   history reuses the same `id` the live `message` frame carried.
 
-Replies delivered while you were disconnected are in the buffer as long as the
-host did not restart, so a short drop loses nothing.
+History is read from NanoClaw's session databases on demand, so it survives a
+host restart and there is nothing to lose by disconnecting. To build scrollback,
+send `history` again with `beforeSeq` set to the `seq` of the oldest turn you
+hold, for as long as `hasMore` is true.
 
 ## Configuration
 

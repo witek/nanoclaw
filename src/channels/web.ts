@@ -18,19 +18,21 @@
  *
  * The central DB is therefore the conversation registry — `messaging_groups`
  * already stores the title (`name`) and the wiring already stores the agent.
- * The adapter keeps an in-memory mirror for fast frame handling and holds no
- * separate persistent state. Message history lives in the session DBs; the
- * in-memory buffer exists only to let a reconnecting client redraw.
+ * The adapter keeps an in-memory mirror of that for fast frame handling and
+ * holds no other state: transcripts are read from the session DBs on demand
+ * (`web-history.ts`), so history survives a host restart and cannot drift from
+ * the authoritative record.
  *
  * Self-registers on import.
  *
- * Wire protocol (JSON text frames, protocol version 3):
+ * Wire protocol (JSON text frames, protocol version 5):
  *
  *   server → client
  *     { type: 'hello',        protocol, agents, conversations }
  *     { type: 'conversation', conversation }          created or retitled
  *     { type: 'ack',          id, conversationId, timestamp }
- *     { type: 'message',      id, conversationId, text, timestamp }
+ *     { type: 'message',      id, conversationId, role, text, timestamp }
+ *     { type: 'history',      conversationId, turns, hasMore }
  *     { type: 'typing',       conversationId, active, status? }
  *     { type: 'error',        error, conversationId? }
  *
@@ -38,7 +40,7 @@
  *     { type: 'new',     agentGroupId, title? }       mint a conversation
  *     { type: 'message', conversationId, text }
  *     { type: 'rename',  conversationId, title }
- *     { type: 'resume',  conversationId, since }      replay buffer
+ *     { type: 'history', conversationId, beforeSeq?, limit? }  read the session DBs
  *     { type: 'list' }                                re-send agents + conversations
  *
  * Auth: WEB_AUTH_TOKEN, presented as `?token=` on the upgrade URL (browsers
@@ -63,13 +65,15 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { readHistory } from './web-history.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
 
-/** Per-conversation replay depth for reconnecting clients. */
-const OUTBOUND_BUFFER_MAX = 200;
+/** Default page size for a `history` request, and the cap on an asked-for one. */
+const HISTORY_LIMIT_DEFAULT = 100;
+const HISTORY_LIMIT_MAX = 500;
 
 /** Bumped only on a breaking frame-shape change, so the client can refuse. */
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 5;
 
 /** Channel type + registry key. Every conversation is a messaging group of
  *  this type; the platform_id distinguishes them. */
@@ -97,13 +101,6 @@ interface Conversation {
   createdAt: string;
 }
 
-interface BufferedMessage {
-  id: string;
-  conversationId: string;
-  text: string;
-  timestamp: number;
-}
-
 interface WebAdapterOptions {
   port: number;
   authToken: string | null;
@@ -124,8 +121,6 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
 
   /** platform_id → conversation. Mirror of the DB, rebuilt on setup. */
   const conversations = new Map<string, Conversation>();
-  /** Conversation id → recent agent replies, for reconnect redraw only. */
-  const buffers = new Map<string, BufferedMessage[]>();
 
   /** Rebuild the mirror from the DB — messaging_groups + their wiring. */
   function loadConversations(): void {
@@ -237,6 +232,18 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     broadcast({ type: 'conversation', conversation });
   }
 
+  /**
+   * Push one turn to every socket. Both directions go through here, so a
+   * `message` frame is the single record of what was said — the client renders
+   * the transcript from the stream instead of stitching its own outbound
+   * bubbles onto our replies. Nothing is retained: the session DBs already
+   * hold the durable copy, which `history` serves.
+   */
+  function push(conversationId: string, role: 'user' | 'agent', id: string, text: string): string {
+    broadcast({ type: 'message', id, conversationId, role, text, timestamp: Date.now() });
+    return id;
+  }
+
   /** A client typed something — route it on its own messaging group. */
   function handleClientMessage(socket: WebSocket, conversationId: unknown, text: string): void {
     if (typeof conversationId !== 'string' || !conversations.has(conversationId)) {
@@ -269,19 +276,30 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       return;
     }
 
+    // Ack first so the sending tab can settle its pending bubble, then echo
+    // the turn to everyone (the sender included) as a normal `message`.
     send(socket, { type: 'ack', id, conversationId, timestamp: Date.now() });
+    push(conversationId, 'user', id, text);
   }
 
-  /** Replay buffered agent replies for one conversation after a reconnect. */
-  function handleResume(socket: WebSocket, conversationId: unknown, since: unknown): void {
-    if (typeof conversationId !== 'string') {
-      send(socket, { type: 'error', error: 'conversationId required' });
+  /**
+   * Serve a page of transcript from the session DBs. Paginates backwards from
+   * `beforeSeq` (omitted = the most recent page), because that is the
+   * direction a scrollback UI reads and because `seq` is a durable cursor —
+   * unlike the wall-clock cursor of the in-memory replay this replaced, it
+   * still means something after a host restart.
+   */
+  function handleHistory(socket: WebSocket, conversationId: unknown, beforeSeq: unknown, limit: unknown): void {
+    if (typeof conversationId !== 'string' || !conversations.has(conversationId)) {
+      send(socket, { type: 'error', error: 'unknown conversationId' });
       return;
     }
-    const cutoff = typeof since === 'number' ? since : 0;
-    for (const message of buffers.get(conversationId) ?? []) {
-      if (message.timestamp > cutoff) send(socket, { type: 'message', ...message });
-    }
+    const capped = typeof limit === 'number' && limit > 0 ? Math.min(limit, HISTORY_LIMIT_MAX) : HISTORY_LIMIT_DEFAULT;
+    const page = readHistory(conversationId, {
+      beforeSeq: typeof beforeSeq === 'number' ? beforeSeq : null,
+      limit: capped,
+    });
+    send(socket, { type: 'history', conversationId, turns: page.turns, hasMore: page.hasMore });
   }
 
   function handleRename(socket: WebSocket, conversationId: unknown, title: unknown): void {
@@ -304,8 +322,9 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     let frame: {
       type?: unknown;
       text?: unknown;
-      since?: unknown;
+      limit?: unknown;
       title?: unknown;
+      beforeSeq?: unknown;
       conversationId?: unknown;
       agentGroupId?: unknown;
     };
@@ -322,8 +341,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       createConversation(socket, frame.agentGroupId, frame.title);
     } else if (frame.type === 'rename') {
       handleRename(socket, frame.conversationId, frame.title);
-    } else if (frame.type === 'resume') {
-      handleResume(socket, frame.conversationId, frame.since);
+    } else if (frame.type === 'history') {
+      handleHistory(socket, frame.conversationId, frame.beforeSeq, frame.limit);
     } else if (frame.type === 'list') {
       send(socket, helloFrame());
     } else {
@@ -414,19 +433,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       const text = extractText(message.content);
       if (!text) return undefined;
 
-      const buffered: BufferedMessage = {
-        id: `web-out-${Date.now()}`,
-        conversationId: platformId,
-        text,
-        timestamp: Date.now(),
-      };
-      const buffer = buffers.get(platformId) ?? [];
-      buffer.push(buffered);
-      while (buffer.length > OUTBOUND_BUFFER_MAX) buffer.shift();
-      buffers.set(platformId, buffer);
-
-      broadcast({ type: 'message', ...buffered });
-      return buffered.id;
+      return push(platformId, 'agent', `web-out-${Date.now()}`, text);
     },
 
     async setTyping(platformId: string, _threadId: string | null, status?: string): Promise<void> {

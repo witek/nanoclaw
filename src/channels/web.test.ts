@@ -1,7 +1,7 @@
 /**
  * Tests for the v2 web channel adapter.
  *
- * Exercises the WebSocket surface (hello / new / message / ack / resume /
+ * Exercises the WebSocket surface (hello / new / message / ack / history /
  * rename / auth), the one-messaging-group-per-conversation model that keeps
  * conversations isolated and lets each pick its own agent, and the
  * ChannelAdapter lifecycle. Runs against a real in-memory central DB — the
@@ -136,7 +136,7 @@ describe('web channel adapter', () => {
 
   it('offers the available agents and no conversations yet', async () => {
     const { client, hello } = await connected(port);
-    expect(hello).toMatchObject({ type: 'hello', protocol: 3, conversations: [] });
+    expect(hello).toMatchObject({ type: 'hello', protocol: 5, conversations: [] });
     expect(hello.agents).toEqual(
       expect.arrayContaining([
         { id: 'ag-nano', name: 'Nano' },
@@ -200,8 +200,10 @@ describe('web channel adapter', () => {
 
     client.socket.send(JSON.stringify({ type: 'message', conversationId: first, text: 'one' }));
     await client.next(); // ack
+    await client.next(); // echo of the user turn
     client.socket.send(JSON.stringify({ type: 'message', conversationId: second, text: 'two' }));
     await client.next(); // ack
+    await client.next(); // echo of the user turn
 
     const calls = (setup.onInbound as ReturnType<typeof vi.fn>).mock.calls;
     expect(calls[0][0]).toBe(first);
@@ -241,27 +243,63 @@ describe('web channel adapter', () => {
     const messageId = await adapter.deliver(id, null, { kind: 'chat', content: { text: 'agent reply' } });
 
     expect(messageId).toBeTruthy();
-    expect(await client.next()).toMatchObject({ type: 'message', conversationId: id, text: 'agent reply' });
+    expect(await client.next()).toMatchObject({
+      type: 'message',
+      conversationId: id,
+      role: 'agent',
+      text: 'agent reply',
+    });
     client.socket.close();
+  });
+
+  it('echoes the operator turn to every socket, tagged as a user message', async () => {
+    const { client } = await connected(port);
+    const other = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    await other.client.next(); // the `conversation` frame from the sibling tab
+
+    client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: 'typed here' }));
+
+    expect(await client.next()).toMatchObject({ type: 'ack', conversationId: id });
+    // The sender sees its own turn as a message too, so the transcript can be
+    // rendered from the stream alone rather than from optimistic local state.
+    expect(await client.next()).toMatchObject({
+      type: 'message',
+      conversationId: id,
+      role: 'user',
+      text: 'typed here',
+    });
+    expect(await other.client.next()).toMatchObject({
+      type: 'message',
+      conversationId: id,
+      role: 'user',
+      text: 'typed here',
+    });
+    client.socket.close();
+    other.client.socket.close();
   });
 
   it('ignores delivery to an unknown conversation', async () => {
     expect(await adapter.deliver('c-nope', null, { kind: 'chat', content: { text: 'x' } })).toBeUndefined();
   });
 
-  it('replays only the requested conversation', async () => {
+  it('serves history from the session DBs, empty before a session exists', async () => {
     const { client } = await connected(port);
-    const kept = await newConversation(client, 'ag-nano');
-    const other = await newConversation(client, 'ag-nano');
+    const id = await newConversation(client, 'ag-nano');
 
-    await adapter.deliver(kept, null, { kind: 'chat', content: { text: 'in kept' } });
-    await adapter.deliver(other, null, { kind: 'chat', content: { text: 'in other' } });
-    await client.next(); // live push for kept
-    await client.next(); // live push for other
+    client.socket.send(JSON.stringify({ type: 'history', conversationId: id }));
 
-    client.socket.send(JSON.stringify({ type: 'resume', conversationId: kept, since: 0 }));
+    // No session until the first message is routed, so nothing to replay —
+    // the live push below is deliberately NOT retained by the adapter.
+    expect(await client.next()).toMatchObject({ type: 'history', conversationId: id, turns: [], hasMore: false });
+    client.socket.close();
+  });
 
-    expect(await client.next()).toMatchObject({ type: 'message', conversationId: kept, text: 'in kept' });
+  it('refuses history for an unknown conversation', async () => {
+    const { client } = await connected(port);
+    client.socket.send(JSON.stringify({ type: 'history', conversationId: 'c-nope' }));
+
+    expect(await client.next()).toMatchObject({ type: 'error', error: 'unknown conversationId' });
     client.socket.close();
   });
 
@@ -329,7 +367,7 @@ describe('web channel adapter auth', () => {
 
     const client = connect(`ws://127.0.0.1:${port}/?token=secret`);
     await client.open;
-    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 3 });
+    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 5 });
     client.socket.close();
 
     await adapter.teardown();
