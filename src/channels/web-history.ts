@@ -43,6 +43,7 @@ import { getMessagingGroupsByChannel } from '../db/messaging-groups.js';
 import { findSession } from '../db/sessions.js';
 import { inboundDbPath, outboundDbPath } from '../session-manager.js';
 import { log } from '../log.js';
+import { describeStoredFiles, type WebFileRef } from './web-files.js';
 
 /** One rendered turn. `seq` is the pagination cursor, `id` the identity. */
 export interface HistoryTurn {
@@ -51,6 +52,8 @@ export interface HistoryTurn {
   role: 'user' | 'agent';
   text: string;
   timestamp: number;
+  /** Present when the turn carried attachments whose bytes are still on disk. */
+  files?: WebFileRef[];
 }
 
 export interface HistoryPage {
@@ -65,6 +68,39 @@ const EMPTY: HistoryPage = { turns: [], hasMore: false };
 function toEpochMs(iso: unknown): number {
   const ms = typeof iso === 'string' ? Date.parse(iso) : NaN;
   return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * The filenames a `messages_out` row declared, as `send_file` writes them.
+ * These are names only — the bytes went to the outbox, and from there to the
+ * web file store keyed by the delivered message id.
+ */
+function filenamesOf(content: unknown): string[] {
+  if (content && typeof content === 'object') {
+    const c = content as { files?: unknown };
+    if (Array.isArray(c.files)) return c.files.filter((f): f is string => typeof f === 'string');
+  }
+  return [];
+}
+
+/**
+ * The filenames an operator turn uploaded. `extractAttachmentFiles` has
+ * already rewritten each entry to `{ name, localPath, ... }` by the time the
+ * row is written, so the name is what survives in the DB — the bytes went to
+ * the session inbox for the agent, and a second copy went to the web file
+ * store under this message's id for the client.
+ */
+function attachmentNamesOf(content: unknown): string[] {
+  if (content && typeof content === 'object') {
+    const c = content as { attachments?: unknown };
+    if (Array.isArray(c.attachments)) {
+      return c.attachments.flatMap((a) => {
+        const name = (a as { name?: unknown } | null)?.name;
+        return typeof name === 'string' && name ? [name] : [];
+      });
+    }
+  }
+  return [];
 }
 
 function textOf(content: unknown): string {
@@ -121,8 +157,23 @@ export function readHistory(conversationId: string, opts: { beforeSeq?: number |
       }
       if (content.echo !== undefined || content.self !== undefined) continue;
       const text = textOf(content);
-      if (!text) continue;
-      turns.push({ id: row.id, seq: row.seq, role: 'user', text, timestamp: toEpochMs(row.timestamp) });
+      // The operator's own uploads were copied into the same store the agent's
+      // attachments use, keyed by this row's id — so the urls the live frame
+      // carried rebuild here exactly as they do for agent turns.
+      const declared = attachmentNamesOf(content);
+      const files = declared.length > 0 ? describeStoredFiles(row.id, declared) : [];
+      // A caption-less upload is still a turn, matching what the adapter put
+      // on the wire; drop only the genuinely empty rows.
+      if (!text && files.length === 0) continue;
+      const turn: HistoryTurn = {
+        id: row.id,
+        seq: row.seq,
+        role: 'user',
+        text,
+        timestamp: toEpochMs(row.timestamp),
+      };
+      if (files.length > 0) turn.files = files;
+      turns.push(turn);
     }
 
     // Agent turns, gated on the host's own delivery record. `delivered` lives
@@ -147,16 +198,26 @@ export function readHistory(conversationId: string, opts: { beforeSeq?: number |
           continue;
         }
         const text = textOf(content);
-        if (!text) continue;
         // Prefer the id the live frame carried, so a client can dedupe against
         // what it already rendered; fall back to the row id for older rows.
-        turns.push({
-          id: delivered.get(row.id) ?? row.id,
+        const id = delivered.get(row.id) ?? row.id;
+        // That same id is the file store's directory name, so the urls the
+        // live frame carried rebuild here with no extra bookkeeping. Files
+        // whose bytes are gone (delivered before the store existed) drop out.
+        const declared = filenamesOf(content);
+        const files = declared.length > 0 ? describeStoredFiles(id, declared) : [];
+        // A caption-less attachment is still a turn — drop only the genuinely
+        // empty rows, matching what `deliver` chose to put on the wire.
+        if (!text && files.length === 0) continue;
+        const turn: HistoryTurn = {
+          id,
           seq: row.seq,
           role: 'agent',
           text,
           timestamp: toEpochMs(row.timestamp),
-        });
+        };
+        if (files.length > 0) turn.files = files;
+        turns.push(turn);
       }
     }
 

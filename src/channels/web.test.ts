@@ -7,8 +7,11 @@
  * ChannelAdapter lifecycle. Runs against a real in-memory central DB — the
  * conversation registry IS the DB, so mocking it would test nothing.
  */
+import fs from 'fs';
 import http from 'http';
 import type { AddressInfo } from 'net';
+import os from 'os';
+import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
@@ -22,6 +25,37 @@ import type { ChannelAdapter, ChannelSetup } from './adapter.js';
 vi.mock('../log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+
+// Attachments are written to DATA_DIR/web-files and never pruned, so point
+// the store at a temp dir the suite can delete wholesale.
+// The literal is repeated inside the factory because vi.mock is hoisted above
+// every top-level binding in this file.
+const TEST_DATA_DIR = path.join(os.tmpdir(), 'nanoclaw-test-web-adapter');
+vi.mock('../config.js', async () => {
+  const actual = await vi.importActual<typeof import('../config.js')>('../config.js');
+  const nodePath = await import('path');
+  const nodeOs = await import('os');
+  return { ...actual, DATA_DIR: nodePath.join(nodeOs.tmpdir(), 'nanoclaw-test-web-adapter') };
+});
+
+/** Fetch a path off the adapter's own HTTP server. */
+async function httpGet(
+  port: number,
+  urlPath: string,
+  method: 'GET' | 'HEAD' = 'GET',
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    // agent:false — the default global agent keeps the socket alive, which
+    // makes the adapter's server.close() in teardown block for seconds.
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, agent: false }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(c as Buffer));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 function makeSetup(overrides: Partial<ChannelSetup> = {}): ChannelSetup {
   return {
@@ -132,11 +166,12 @@ describe('web channel adapter', () => {
   afterEach(async () => {
     await adapter.teardown();
     closeDb();
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 
   it('offers the available agents and no conversations yet', async () => {
     const { client, hello } = await connected(port);
-    expect(hello).toMatchObject({ type: 'hello', protocol: 5, conversations: [] });
+    expect(hello).toMatchObject({ type: 'hello', protocol: 7, conversations: [] });
     expect(hello.agents).toEqual(
       expect.arrayContaining([
         { id: 'ag-nano', name: 'Nano' },
@@ -279,6 +314,93 @@ describe('web channel adapter', () => {
     other.client.socket.close();
   });
 
+  it('pushes attachment refs on the reply and serves the bytes over HTTP', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+
+    await adapter.deliver(id, null, {
+      kind: 'chat',
+      content: { text: 'here is the chart' },
+      files: [{ filename: 'chart.png', data: Buffer.from('png bytes') }],
+    });
+
+    const frame = (await client.next()) as { files: Array<{ filename: string; size: number; url: string }> };
+    expect(frame).toMatchObject({ type: 'message', role: 'agent', text: 'here is the chart' });
+    expect(frame.files).toEqual([{ filename: 'chart.png', size: 9, url: expect.stringContaining('/api/files/') }]);
+
+    // The frame carries no bytes; the client fetches them off the same server.
+    const res = await httpGet(port, frame.files[0].url);
+    expect(res.status).toBe(200);
+    expect(res.body.toString()).toBe('png bytes');
+    expect(res.headers['content-type']).toBe('image/png');
+    expect(res.headers['content-length']).toBe('9');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    client.socket.close();
+  });
+
+  it('delivers a file that arrives with no caption', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+
+    const messageId = await adapter.deliver(id, null, {
+      kind: 'chat',
+      content: { text: '' },
+      files: [{ filename: 'notes.txt', data: Buffer.from('body') }],
+    });
+
+    // Text-only emptiness used to end delivery here — a bare attachment is
+    // still a turn and must reach the client.
+    expect(messageId).toBeTruthy();
+    expect(await client.next()).toMatchObject({
+      type: 'message',
+      role: 'agent',
+      text: '',
+      files: [{ filename: 'notes.txt' }],
+    });
+    client.socket.close();
+  });
+
+  it('answers HEAD with the metadata and no body', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    await adapter.deliver(id, null, {
+      kind: 'chat',
+      content: { text: 'x' },
+      files: [{ filename: 'a.txt', data: Buffer.from('hello') }],
+    });
+    const frame = (await client.next()) as { files: Array<{ url: string }> };
+
+    const res = await httpGet(port, frame.files[0].url, 'HEAD');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-length']).toBe('5');
+    expect(res.body).toHaveLength(0);
+    client.socket.close();
+  });
+
+  it('serves a non-inline type as a download', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    await adapter.deliver(id, null, {
+      kind: 'chat',
+      content: { text: 'x' },
+      files: [{ filename: 'page.html', data: Buffer.from('<script>alert(1)</script>') }],
+    });
+    const frame = (await client.next()) as { files: Array<{ url: string }> };
+
+    const res = await httpGet(port, frame.files[0].url);
+    // Rendering agent-authored HTML in place would run it against the client
+    // app's origin, so it downloads instead.
+    expect(res.headers['content-disposition']).toContain('attachment');
+    client.socket.close();
+  });
+
+  it('404s an unknown or traversing file path without leaking which', async () => {
+    expect((await httpGet(port, '/api/files/web-out-nope/a.txt')).status).toBe(404);
+    expect((await httpGet(port, '/api/files/..%2F..%2Fetc/passwd')).status).toBe(404);
+    expect((await httpGet(port, '/api/files/web-out-1/..%2F..%2Fpasswd')).status).toBe(404);
+    expect((await httpGet(port, '/api/files/')).status).toBe(404);
+  });
+
   it('ignores delivery to an unknown conversation', async () => {
     expect(await adapter.deliver('c-nope', null, { kind: 'chat', content: { text: 'x' } })).toBeUndefined();
   });
@@ -367,9 +489,263 @@ describe('web channel adapter auth', () => {
 
     const client = connect(`ws://127.0.0.1:${port}/?token=secret`);
     await client.open;
-    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 5 });
+    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 7 });
     client.socket.close();
 
     await adapter.teardown();
+  });
+
+  it('gates the file route on the same token as the upgrade', async () => {
+    const port = await getFreePort();
+    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    await adapter.setup(makeSetup());
+    seedAgent('ag-nano', 'Nano');
+
+    const client = connect(`ws://127.0.0.1:${port}/?token=secret`);
+    await client.open;
+    await client.next(); // hello
+    const id = await newConversation(client, 'ag-nano');
+    await adapter.deliver(id, null, {
+      kind: 'chat',
+      content: { text: 'x' },
+      files: [{ filename: 'a.txt', data: Buffer.from('hello') }],
+    });
+    const frame = (await client.next()) as { files: Array<{ url: string }> };
+    const url = frame.files[0].url;
+
+    expect((await httpGet(port, url)).status).toBe(401);
+    // A browser cannot set a header on an <img src>, so the query parameter is
+    // the load-bearing form here — same as on the upgrade.
+    const ok = await httpGet(port, `${url}?token=secret`);
+    expect(ok.status).toBe(200);
+    expect(ok.body.toString()).toBe('hello');
+
+    client.socket.close();
+    await adapter.teardown();
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+  });
+});
+
+/** POST raw bytes to the upload endpoint, as a browser's fetch would. */
+async function httpPost(
+  port: number,
+  urlPath: string,
+  body: Buffer,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: urlPath,
+        method: 'POST',
+        agent: false,
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c as Buffer));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString();
+          let json: Record<string, unknown> = {};
+          try {
+            json = JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            /* non-JSON body — leave it empty, the status is what matters */
+          }
+          resolve({ status: res.statusCode ?? 0, json });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+describe('web channel client uploads', () => {
+  let adapter: ChannelAdapter;
+  let port: number;
+  let setup: ChannelSetup;
+
+  beforeEach(async () => {
+    runMigrations(initTestDb());
+    seedAgent('ag-nano', 'Nano');
+    port = await getFreePort();
+    adapter = createWebAdapter({ port, authToken: null, userId: 'default' });
+    setup = makeSetup();
+    await adapter.setup(setup);
+  });
+
+  afterEach(async () => {
+    await adapter.teardown();
+    closeDb();
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+  });
+
+  /** Stage one file and return the id a `message` frame would claim. */
+  async function upload(filename: string, body: string): Promise<string> {
+    const res = await httpPost(port, `/api/uploads?filename=${encodeURIComponent(filename)}`, Buffer.from(body));
+    expect(res.status).toBe(200);
+    return res.json.uploadId as string;
+  }
+
+  it('hands the agent the bytes as a base64 attachment', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    const uploadId = await upload('report.pdf', 'PDFBYTES');
+
+    client.socket.send(
+      JSON.stringify({ type: 'message', conversationId: id, text: 'have a look', uploadIds: [uploadId] }),
+    );
+    await client.next(); // ack
+
+    expect(setup.onInbound).toHaveBeenCalledTimes(1);
+    const [, , inbound] = (setup.onInbound as ReturnType<typeof vi.fn>).mock.calls[0];
+    const content = inbound.content as { text: string; attachments: Array<Record<string, unknown>> };
+    expect(content.text).toBe('have a look');
+    expect(content.attachments).toHaveLength(1);
+    // The shape the host's own inbound pipeline consumes: base64 `data` under
+    // `name`, which extractAttachmentFiles stages into the session inbox.
+    expect(content.attachments[0]).toMatchObject({
+      type: 'file',
+      name: 'report.pdf',
+      mimeType: 'application/pdf',
+      size: 8,
+    });
+    expect(Buffer.from(content.attachments[0].data as string, 'base64').toString()).toBe('PDFBYTES');
+
+    client.socket.close();
+  });
+
+  it('echoes the upload back on the sender own turn, fetchable by url', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    const uploadId = await upload('photo.png', 'PNGBYTES');
+
+    client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: '', uploadIds: [uploadId] }));
+    await client.next(); // ack
+    const frame = (await client.next()) as {
+      role: string;
+      files: Array<{ filename: string; size: number; url: string }>;
+    };
+
+    expect(frame.role).toBe('user');
+    expect(frame.files).toHaveLength(1);
+    expect(frame.files[0]).toMatchObject({ filename: 'photo.png', size: 8 });
+
+    const fetched = await httpGet(port, frame.files[0].url);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.toString()).toBe('PNGBYTES');
+
+    client.socket.close();
+  });
+
+  it('accepts a file with no caption as a turn', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    const uploadId = await upload('silent.txt', 'x');
+
+    client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: '', uploadIds: [uploadId] }));
+
+    expect((await client.next()).type).toBe('ack');
+    expect(setup.onInbound).toHaveBeenCalledTimes(1);
+
+    client.socket.close();
+  });
+
+  it('still rejects a message with neither text nor files', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+
+    client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: '   ' }));
+
+    expect(await client.next()).toMatchObject({ type: 'error', error: 'text or files required' });
+    expect(setup.onInbound).not.toHaveBeenCalled();
+
+    client.socket.close();
+  });
+
+  it('consumes an upload so a replayed frame cannot attach it twice', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    const uploadId = await upload('once.txt', 'data');
+
+    const frame = JSON.stringify({ type: 'message', conversationId: id, text: 'hi', uploadIds: [uploadId] });
+    client.socket.send(frame);
+    await client.next();
+    await client.next();
+    client.socket.send(frame);
+    await client.next();
+
+    const calls = (setup.onInbound as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect((calls[0][2].content as { attachments?: unknown[] }).attachments).toHaveLength(1);
+    // Second time round the staged copy is gone, so the text still lands but
+    // the attachment does not reappear.
+    expect((calls[1][2].content as { attachments?: unknown[] }).attachments).toBeUndefined();
+
+    client.socket.close();
+  });
+
+  it('gives two same-millisecond messages distinct file directories', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+    const first = await upload('same.txt', 'ONE');
+    const second = await upload('same.txt', 'TWO');
+
+    client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: 'a', uploadIds: [first] }));
+    await client.next();
+    const frameA = (await client.next()) as { files: Array<{ url: string }> };
+    client.socket.send(JSON.stringify({ type: 'message', conversationId: id, text: 'b', uploadIds: [second] }));
+    await client.next();
+    const frameB = (await client.next()) as { files: Array<{ url: string }> };
+
+    expect(frameA.files[0].url).not.toBe(frameB.files[0].url);
+    expect((await httpGet(port, frameA.files[0].url)).body.toString()).toBe('ONE');
+    expect((await httpGet(port, frameB.files[0].url)).body.toString()).toBe('TWO');
+
+    client.socket.close();
+  });
+
+  it('rejects an upload with no filename and one that would traverse', async () => {
+    expect((await httpPost(port, '/api/uploads', Buffer.from('x'))).status).toBe(400);
+    expect(
+      (await httpPost(port, `/api/uploads?filename=${encodeURIComponent('../escape.txt')}`, Buffer.from('x'))).status,
+    ).toBe(400);
+  });
+
+  it('sends the message anyway when a claimed id does not resolve', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano');
+
+    client.socket.send(
+      JSON.stringify({ type: 'message', conversationId: id, text: 'still here', uploadIds: ['up-nope'] }),
+    );
+    await client.next();
+
+    expect(setup.onInbound).toHaveBeenCalledTimes(1);
+    const [, , inbound] = (setup.onInbound as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect((inbound.content as { text: string }).text).toBe('still here');
+    expect((inbound.content as { attachments?: unknown }).attachments).toBeUndefined();
+
+    client.socket.close();
+  });
+});
+
+describe('web channel upload auth', () => {
+  it('requires the token to upload', async () => {
+    runMigrations(initTestDb());
+    seedAgent('ag-nano', 'Nano');
+    const port = await getFreePort();
+    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    await adapter.setup(makeSetup());
+
+    expect((await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'))).status).toBe(401);
+    const ok = await httpPost(port, '/api/uploads?filename=a.txt&token=secret', Buffer.from('x'));
+    expect(ok.status).toBe(200);
+
+    await adapter.teardown();
+    closeDb();
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 });

@@ -25,23 +25,44 @@
  *
  * Self-registers on import.
  *
- * Wire protocol (JSON text frames, protocol version 5):
+ * Wire protocol (JSON text frames, protocol version 7):
  *
  *   server → client
  *     { type: 'hello',        protocol, agents, conversations }
  *     { type: 'conversation', conversation }          created or retitled
  *     { type: 'ack',          id, conversationId, timestamp }
- *     { type: 'message',      id, conversationId, role, text, timestamp }
+ *     { type: 'message',      id, conversationId, role, text, timestamp, files? }
  *     { type: 'history',      conversationId, turns, hasMore }
  *     { type: 'typing',       conversationId, active, status? }
  *     { type: 'error',        error, conversationId? }
  *
  *   client → server
  *     { type: 'new',     agentGroupId, title? }       mint a conversation
- *     { type: 'message', conversationId, text }
+ *     { type: 'message', conversationId, text, uploadIds? }
  *     { type: 'rename',  conversationId, title }
  *     { type: 'history', conversationId, beforeSeq?, limit? }  read the session DBs
  *     { type: 'list' }                                re-send agents + conversations
+ *
+ * Attachments ride as `files: [{ filename, size, url }]` on `message` frames
+ * (and on history turns), in BOTH directions. The bytes are never in the
+ * frame — the client GETs the url off this same server, authenticating the
+ * same way it did the upgrade. They are stored under `data/web-files/`; see
+ * `web-files.ts` for the retention rules.
+ *
+ * Sending a file goes the other way round, over HTTP rather than the socket:
+ *
+ *   POST /api/uploads?filename=<name>   raw bytes as the body
+ *     → { uploadId, filename, size }
+ *
+ * then name the ids on the next message frame:
+ *
+ *   { type: 'message', conversationId, text, uploadIds: ['up-...'] }
+ *
+ * The upload is staged (`web-uploads.ts`) until that frame claims it, which
+ * keeps bytes off the WebSocket — `ws` buffers a whole frame before the
+ * handler runs and frames are strictly ordered, so a large inline payload
+ * would stall acks and typing behind it. Text may be empty when files are
+ * present: a file with no caption is still a turn.
  *
  * Auth: WEB_AUTH_TOKEN, presented as `?token=` on the upgrade URL (browsers
  * cannot set headers on a WebSocket handshake) or as an Authorization header
@@ -49,6 +70,7 @@
  * listener is bound to 127.0.0.1.
  */
 import { randomUUID } from 'crypto';
+import fs from 'fs';
 import http from 'http';
 
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -65,6 +87,15 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { FILES_ROUTE, contentTypeFor, resolveStoredFile, storeOutboundFiles, type WebFileRef } from './web-files.js';
+import {
+  MAX_UPLOAD_BYTES,
+  UPLOADS_ROUTE,
+  UPLOAD_TTL_MS,
+  claimUploads,
+  stageUpload,
+  sweepUploads,
+} from './web-uploads.js';
 import { readHistory } from './web-history.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
 
@@ -73,7 +104,7 @@ const HISTORY_LIMIT_DEFAULT = 100;
 const HISTORY_LIMIT_MAX = 500;
 
 /** Bumped only on a breaking frame-shape change, so the client can refuse. */
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 7;
 
 /** Channel type + registry key. Every conversation is a messaging group of
  *  this type; the platform_id distinguishes them. */
@@ -117,6 +148,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
   let server: http.Server | null = null;
   let wss: WebSocketServer | null = null;
   let setupConfig: ChannelSetup | null = null;
+  /** Collects staged uploads no `message` frame ever claimed. */
+  let uploadSweep: NodeJS.Timeout | null = null;
   const sockets = new Set<WebSocket>();
 
   /** platform_id → conversation. Mirror of the DB, rebuilt on setup. */
@@ -236,34 +269,77 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * Push one turn to every socket. Both directions go through here, so a
    * `message` frame is the single record of what was said — the client renders
    * the transcript from the stream instead of stitching its own outbound
-   * bubbles onto our replies. Nothing is retained: the session DBs already
-   * hold the durable copy, which `history` serves.
+   * bubbles onto our replies. Nothing is retained here: the session DBs hold
+   * the durable copy of the text, which `history` serves, and attachment bytes
+   * live in the file store that `files` points at.
    */
-  function push(conversationId: string, role: 'user' | 'agent', id: string, text: string): string {
-    broadcast({ type: 'message', id, conversationId, role, text, timestamp: Date.now() });
+  function push(
+    conversationId: string,
+    role: 'user' | 'agent',
+    id: string,
+    text: string,
+    files?: WebFileRef[],
+  ): string {
+    const frame: Record<string, unknown> = { type: 'message', id, conversationId, role, text, timestamp: Date.now() };
+    if (files && files.length > 0) frame.files = files;
+    broadcast(frame);
     return id;
   }
 
-  /** A client typed something — route it on its own messaging group. */
-  function handleClientMessage(socket: WebSocket, conversationId: unknown, text: string): void {
+  /**
+   * A client typed something — route it on its own messaging group.
+   *
+   * `uploadIds` name files already staged by `POST /api/uploads`. They are
+   * claimed here (read once, then deleted), turned into the same
+   * `content.attachments[].data` shape every other channel produces, and
+   * echoed back on the user's own frame so the sender sees their attachment
+   * in the transcript rather than an empty bubble.
+   */
+  function handleClientMessage(socket: WebSocket, conversationId: unknown, text: string, uploadIds: unknown): void {
     if (typeof conversationId !== 'string' || !conversations.has(conversationId)) {
       send(socket, { type: 'error', error: 'unknown conversationId — send { type: "new" } first' });
       return;
     }
-    if (!text.trim()) {
-      send(socket, { type: 'error', error: 'text required', conversationId });
+
+    const claimed = Array.isArray(uploadIds) ? claimUploads(uploadIds.filter((u) => typeof u === 'string')) : [];
+
+    // A file with no caption is a turn, exactly as it is on the way out
+    // (`deliver` applies the same rule) — so emptiness alone no longer ends
+    // the message; only nothing-at-all does.
+    if (!text.trim() && claimed.length === 0) {
+      send(socket, { type: 'error', error: 'text or files required', conversationId });
       return;
     }
 
-    const id = `web-${Date.now()}`;
+    // Random suffix, not just the clock: this id names a directory in the file
+    // store, and two messages within one millisecond would otherwise land
+    // their attachments together. Same shape as the outbound id for that
+    // reason.
+    const id = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const content: Record<string, unknown> = {
+      text,
+      sender: 'Web',
+      senderId: `web:${opts.userId}`,
+    };
+    if (claimed.length > 0) {
+      // base64 `data` is what the host's inbound pipeline consumes:
+      // `extractAttachmentFiles` (src/session-manager.ts) stages each one into
+      // the session's `inbox/<messageId>/`, strips `data`, and leaves a
+      // `localPath` the container formatter renders as a real /workspace path.
+      content.attachments = claimed.map((file) => ({
+        type: 'file',
+        name: file.filename,
+        mimeType: contentTypeFor(file.filename),
+        size: file.size,
+        data: file.data.toString('base64'),
+      }));
+    }
+
     const inbound: InboundMessage = {
       id,
       kind: 'chat',
-      content: {
-        text,
-        sender: 'Web',
-        senderId: `web:${opts.userId}`,
-      },
+      content,
       timestamp: new Date().toISOString(),
     };
 
@@ -276,10 +352,22 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       return;
     }
 
+    // Keep a copy in the same store the agent's own attachments use, keyed by
+    // this message id. That is what lets the echo below carry urls, and what
+    // lets `web-history.ts` rebuild them on scrollback with no extra
+    // bookkeeping — it already derives urls from a message id and a filename.
+    const files =
+      claimed.length > 0
+        ? storeOutboundFiles(
+            id,
+            claimed.map((f) => ({ filename: f.filename, data: f.data })),
+          )
+        : [];
+
     // Ack first so the sending tab can settle its pending bubble, then echo
     // the turn to everyone (the sender included) as a normal `message`.
     send(socket, { type: 'ack', id, conversationId, timestamp: Date.now() });
-    push(conversationId, 'user', id, text);
+    push(conversationId, 'user', id, text, files);
   }
 
   /**
@@ -318,6 +406,129 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     broadcast({ type: 'conversation', conversation });
   }
 
+  /**
+   * Serve one stored attachment: `GET /api/files/<messageId>/<filename>`.
+   *
+   * Both segments are attacker-controlled in principle, so nothing is joined
+   * onto a path here — `resolveStoredFile` does the validation and hands back
+   * an already-realpath-checked location, or null, which is a flat 404. A
+   * missing file and a malformed request are deliberately indistinguishable
+   * from outside.
+   */
+  function serveFile(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const url = new URL(req.url ?? '/', `http://localhost:${opts.port}`);
+    const segments = url.pathname.slice(FILES_ROUTE.length).split('/');
+    let messageId: string;
+    let filename: string;
+    try {
+      messageId = decodeURIComponent(segments[0] ?? '');
+      filename = decodeURIComponent(segments[1] ?? '');
+    } catch {
+      messageId = '';
+      filename = '';
+    }
+
+    const file = segments.length === 2 ? resolveStoredFile(messageId, filename) : null;
+    if (!file) {
+      res
+        .writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
+        .end(JSON.stringify({ error: 'Not found' }));
+      return;
+    }
+
+    // `nosniff` matters here: the content type is derived from the agent's own
+    // filename extension, so without it a browser could sniff its way to
+    // treating an octet-stream as something executable.
+    const headers: Record<string, string> = {
+      'Content-Type': file.contentType,
+      'Content-Length': String(file.size),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': `${file.inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      // Immutable in the strong sense: the url embeds a message id that is
+      // never reused, and the store never rewrites a file in place.
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    };
+
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers).end();
+      return;
+    }
+
+    res.writeHead(200, headers);
+    const stream = fs.createReadStream(file.path);
+    stream.on('error', (err) => {
+      log.warn('Web file stream failed', { messageId, filename, err });
+      res.destroy();
+    });
+    stream.pipe(res);
+  }
+
+  /**
+   * Read a request body with a hard ceiling, destroying the connection the
+   * moment it is exceeded.
+   *
+   * The cap is enforced as chunks arrive rather than on `Content-Length`,
+   * which a client controls and can simply understate. Rejecting mid-stream
+   * also means an oversized upload stops costing memory at the limit instead
+   * of after the whole body has been buffered.
+   */
+  function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer | null> {
+    return new Promise((resolve) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      req.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > limit) {
+          req.destroy();
+          resolve(null);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('error', () => resolve(null));
+    });
+  }
+
+  /**
+   * Accept one client attachment: `POST /api/uploads?filename=<name>`.
+   *
+   * Raw bytes as the body, filename on the query string — deliberately not
+   * multipart, which would mean taking on a parser dependency for a
+   * single-file-per-request endpoint that gains nothing from one.
+   *
+   * The upload is staged, not delivered: it becomes part of a message only
+   * when a later `message` frame names the returned `uploadId`. Splitting it
+   * that way is what keeps the bytes off the WebSocket while leaving exactly
+   * one path — the `message` frame — on which a turn is created.
+   */
+  async function handleUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', `http://localhost:${opts.port}`);
+    const filename = url.searchParams.get('filename') ?? '';
+
+    const json = (status: number, body: unknown): void => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
+    };
+
+    if (!filename) {
+      json(400, { error: 'filename query parameter required' });
+      return;
+    }
+
+    const body = await readBody(req, MAX_UPLOAD_BYTES);
+    if (!body) {
+      json(413, { error: `upload exceeds ${MAX_UPLOAD_BYTES} bytes` });
+      return;
+    }
+
+    const staged = stageUpload(filename, body);
+    if (!staged) {
+      json(400, { error: 'upload rejected' });
+      return;
+    }
+    json(200, staged);
+  }
+
   function handleFrame(socket: WebSocket, raw: string): void {
     let frame: {
       type?: unknown;
@@ -325,6 +536,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       limit?: unknown;
       title?: unknown;
       beforeSeq?: unknown;
+      uploadIds?: unknown;
       conversationId?: unknown;
       agentGroupId?: unknown;
     };
@@ -336,7 +548,12 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
 
     if (frame.type === 'message') {
-      handleClientMessage(socket, frame.conversationId, typeof frame.text === 'string' ? frame.text : '');
+      handleClientMessage(
+        socket,
+        frame.conversationId,
+        typeof frame.text === 'string' ? frame.text : '',
+        frame.uploadIds,
+      );
     } else if (frame.type === 'new') {
       createConversation(socket, frame.agentGroupId, frame.title);
     } else if (frame.type === 'rename') {
@@ -362,8 +579,35 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       wss = new WebSocketServer({ noServer: true });
 
       server = http.createServer((req, res) => {
-        // The only plain-HTTP route: lets the client (and a human with curl)
-        // check the channel is up before attempting an upgrade.
+        // Attachments. Same token as the upgrade, because a browser cannot set
+        // a header on an <img src>/<a href> either — `authorized` accepts
+        // `?token=` for exactly that reason.
+        if ((req.method === 'GET' || req.method === 'HEAD') && (req.url ?? '/').startsWith(FILES_ROUTE)) {
+          if (!authorized(req)) {
+            res
+              .writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' })
+              .end(JSON.stringify({ error: 'Unauthorized' }));
+            return;
+          }
+          serveFile(req, res);
+          return;
+        }
+
+        // Client attachments on their way IN. Same auth as everything else on
+        // this server; the bytes are staged until a `message` frame claims them.
+        if (req.method === 'POST' && (req.url ?? '/').startsWith(UPLOADS_ROUTE)) {
+          if (!authorized(req)) {
+            res
+              .writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' })
+              .end(JSON.stringify({ error: 'Unauthorized' }));
+            return;
+          }
+          void handleUpload(req, res);
+          return;
+        }
+
+        // Lets the client (and a human with curl) check the channel is up
+        // before attempting an upgrade.
         if (req.method === 'GET' && (req.url ?? '/').startsWith('/api/health')) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(
             JSON.stringify({
@@ -401,6 +645,11 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
         });
       });
 
+      // Orphan collection. `unref` so a pending sweep never holds the process
+      // open — this is housekeeping, not work anything waits on.
+      uploadSweep = setInterval(() => sweepUploads(), UPLOAD_TTL_MS);
+      uploadSweep.unref();
+
       await new Promise<void>((resolve, reject) => {
         server!.once('error', reject);
         server!.listen(opts.port, '127.0.0.1', () => {
@@ -411,6 +660,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     },
 
     async teardown(): Promise<void> {
+      if (uploadSweep) {
+        clearInterval(uploadSweep);
+        uploadSweep = null;
+      }
       for (const socket of sockets) socket.close();
       sockets.clear();
       wss?.close();
@@ -431,9 +684,19 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
         return undefined;
       }
       const text = extractText(message.content);
-      if (!text) return undefined;
+      // A file with no caption is still a turn, so emptiness alone no longer
+      // ends delivery — only a message carrying neither text nor files does.
+      if (!text && !message.files?.length) return undefined;
 
-      return push(platformId, 'agent', `web-out-${Date.now()}`, text);
+      // Random suffix, not just the clock: this id is the file store's
+      // directory name, and two replies within one millisecond would otherwise
+      // land their attachments in the same directory.
+      const id = `web-out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // Store before broadcasting, so a client that fetches the url the instant
+      // the frame lands finds the bytes already there.
+      const files = message.files?.length ? storeOutboundFiles(id, message.files) : [];
+
+      return push(platformId, 'agent', id, text, files);
     },
 
     async setTyping(platformId: string, _threadId: string | null, status?: string): Promise<void> {

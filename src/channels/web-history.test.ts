@@ -19,6 +19,7 @@ import { createMessagingGroup } from '../db/messaging-groups.js';
 import { runMigrations } from '../db/migrations/index.js';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../db/schema.js';
 import { createSession } from '../db/sessions.js';
+import { storeOutboundFiles } from './web-files.js';
 import { readHistory } from './web-history.js';
 
 const TEST_DIR = '/tmp/nanoclaw-test-web-history';
@@ -30,6 +31,12 @@ const NOW = '2026-08-19T10:00:00.000Z';
 vi.mock('../log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+
+// Attachment refs are rebuilt from the file store, which hangs off DATA_DIR.
+vi.mock('../config.js', async () => {
+  const actual = await vi.importActual<typeof import('../config.js')>('../config.js');
+  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-web-history/data' };
+});
 
 vi.mock('../session-manager.js', () => ({
   inboundDbPath: (ag: string, s: string) => path.join('/tmp/nanoclaw-test-web-history', ag, s, 'inbound.db'),
@@ -208,6 +215,45 @@ describe('readHistory', () => {
     expect(older.hasMore).toBe(false);
   });
 
+  it('rebuilds attachment refs from the delivered message id', () => {
+    // The store is keyed by platform_message_id, so history reconstructs the
+    // very urls the live frame carried without recording them anywhere.
+    storeOutboundFiles('web-out-1', [{ filename: 'chart.png', data: Buffer.from('png bytes') }]);
+    seedSession([], [[3, 'chat', { text: 'here', files: ['chart.png'] }]], [['out-3', 'web-out-1']]);
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0].files).toEqual([{ filename: 'chart.png', size: 9, url: '/api/files/web-out-1/chart.png' }]);
+  });
+
+  it('keeps a caption-less attachment as a turn', () => {
+    storeOutboundFiles('web-out-1', [{ filename: 'notes.txt', data: Buffer.from('body') }]);
+    seedSession([], [[3, 'chat', { text: '', files: ['notes.txt'] }]], [['out-3', 'web-out-1']]);
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).toMatchObject({ role: 'agent', text: '' });
+  });
+
+  it('drops a declared file whose bytes were never stored, keeping the text', () => {
+    // What rows delivered before the file store existed look like.
+    seedSession([], [[3, 'chat', { text: 'here', files: ['gone.pdf'] }]], [['out-3', 'web-out-old']]);
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0].text).toBe('here');
+    expect(turns[0].files).toBeUndefined();
+  });
+
+  it('still drops a row with neither text nor files', () => {
+    seedSession([], [[3, 'chat', { other: 'payload' }]], [['out-3', 'web-out-1']]);
+
+    expect(readHistory(CONVO, { limit: 100 }).turns).toEqual([]);
+  });
+
   it('returns empty for a conversation that has no session yet', () => {
     createMessagingGroup({
       id: 'mg-2',
@@ -221,6 +267,43 @@ describe('readHistory', () => {
     });
 
     expect(readHistory('c-fresh', { limit: 100 })).toEqual({ turns: [], hasMore: false });
+  });
+
+  it('rebuilds attachment refs for an operator upload', () => {
+    // The adapter copies a client upload into the same store under the
+    // messages_in id, so scrollback reconstructs those urls the same way it
+    // does for agent turns.
+    storeOutboundFiles('in-2', [{ filename: 'report.pdf', data: Buffer.from('PDFBYTES') }]);
+    seedSession(
+      [[2, 'chat', { text: 'have a look', attachments: [{ name: 'report.pdf', localPath: 'inbox/in-2/report.pdf' }] }]],
+      [],
+    );
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).toMatchObject({ role: 'user', text: 'have a look' });
+    expect(turns[0].files).toEqual([{ filename: 'report.pdf', size: 8, url: '/api/files/in-2/report.pdf' }]);
+  });
+
+  it('keeps a caption-less operator upload as a turn', () => {
+    storeOutboundFiles('in-2', [{ filename: 'photo.png', data: Buffer.from('PNG') }]);
+    seedSession([[2, 'chat', { text: '', attachments: [{ name: 'photo.png' }] }]], []);
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).toMatchObject({ role: 'user', text: '' });
+  });
+
+  it('drops an operator attachment whose bytes are gone, keeping the text', () => {
+    seedSession([[2, 'chat', { text: 'sent you a file', attachments: [{ name: 'gone.bin' }] }]], []);
+
+    const { turns } = readHistory(CONVO, { limit: 100 });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0].text).toBe('sent you a file');
+    expect(turns[0].files).toBeUndefined();
   });
 
   it('returns empty for an unknown conversation', () => {

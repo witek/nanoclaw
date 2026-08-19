@@ -6,7 +6,7 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **5**.
+Adapter source: `src/channels/web.ts`. Protocol version: **7**.
 
 ## The one idea you need
 
@@ -44,11 +44,15 @@ so treat "connection failed immediately" as "probably the token".
 If `WEB_AUTH_TOKEN` is unset the adapter accepts everything. That is only safe
 because of the loopback bind.
 
-There is one plain-HTTP route, useful for a pre-flight check or a health badge:
+Three plain-HTTP routes exist alongside the socket. One is a pre-flight check,
+useful for a health badge:
 
 ```
-GET /api/health → { "ok": true, "protocol": 5, "clients": 1, "conversations": 4 }
+GET /api/health → { "ok": true, "protocol": 7, "clients": 1, "conversations": 4 }
 ```
+
+The other two carry attachments — see [Files](#files) and
+[Sending files](#sending-files).
 
 ## Protocol
 
@@ -62,8 +66,8 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `hello` | `protocol`, `agents`, `conversations` | Immediately on connect, and in reply to `list` |
 | `conversation` | `conversation` | A conversation was created or retitled |
 | `ack` | `id`, `conversationId`, `timestamp` | Your message was accepted for routing |
-| `message` | `id`, `conversationId`, `role`, `text`, `timestamp` | A turn in the conversation — `role` is `"user"` or `"agent"` |
-| `history` | `conversationId`, `turns`, `hasMore` | A page of transcript, oldest-first, in reply to `history` |
+| `message` | `id`, `conversationId`, `role`, `text`, `timestamp`, `files?` | A turn in the conversation — `role` is `"user"` or `"agent"` |
+| `history` | `conversationId`, `turns`, `hasMore` | A page of transcript, oldest-first, in reply to `history`. Turns may carry `files` |
 | `typing` | `conversationId`, `active`, `status?` | The agent is working |
 | `error` | `error`, `conversationId?` | A frame was rejected |
 
@@ -72,7 +76,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | Frame | Payload | Notes |
 |---|---|---|
 | `new` | `agentGroupId`, `title?` | Creates a conversation. Title defaults to `"New conversation"` |
-| `message` | `conversationId`, `text` | `conversationId` must already exist |
+| `message` | `conversationId`, `text`, `uploadIds?` | `conversationId` must already exist. `uploadIds` attach files staged via `POST /api/uploads` — see [Sending files](#sending-files). `text` may be empty when `uploadIds` is not |
 | `rename` | `conversationId`, `title` | Persists to the messaging group |
 | `history` | `conversationId`, `beforeSeq?`, `limit?` | A page of transcript ending before `beforeSeq`. Omit `beforeSeq` for the most recent page. `limit` defaults to 100, capped at 500 |
 | `list` | — | Re-sends a `hello` frame |
@@ -83,7 +87,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 // hello
 {
   "type": "hello",
-  "protocol": 5,
+  "protocol": 7,
   "agents": [ { "id": "ag-1786727838061-xmi3e4", "name": "Nano" } ],
   "conversations": [
     {
@@ -112,6 +116,132 @@ under a `conversation` key.
   "hasMore": false   // false = you have reached the start of the conversation
 }
 ```
+
+## Files
+
+Attachments travel in both directions, and in both directions the `message`
+frame carries a `files` array alongside the text. The bytes are **not** in the frame — each entry points at a
+URL on this same server:
+
+```jsonc
+// message, with an attachment
+{
+  "type": "message",
+  "id": "web-out-1787139571000-k3d9a1",
+  "conversationId": "c-1787139552093-ymww7d",
+  "role": "agent",
+  "text": "Here's the chart.",
+  "timestamp": 1787139571000,
+  "files": [
+    {
+      "filename": "chart.png",
+      "size": 20481,                                  // bytes, so you can render a size without fetching
+      "url": "/api/files/web-out-1787139571000-k3d9a1/chart.png"
+    }
+  ]
+}
+```
+
+`url` is host-relative — resolve it against the same origin you opened the
+socket on, and append the token:
+
+```
+GET http://127.0.0.1:8767/api/files/<messageId>/<filename>?token=<WEB_AUTH_TOKEN>
+```
+
+Auth works exactly as it does on the upgrade: `?token=` or an `Authorization:
+Bearer` header. The query form is the one that matters in a browser, since you
+cannot set a header on an `<img src>` or a download link. Without it you get
+`401`; for a file that does not exist, `404`.
+
+Notes for the client:
+
+- **`GET` and `HEAD` are supported.** `HEAD` gives you `Content-Length` and
+  `Content-Type` with no body. Range requests are not supported, so a long video
+  will not seek.
+- **`Content-Disposition` tells you the intent.** Images, PDFs, audio, video and
+  plain text come back `inline` and are safe to render in place; everything else
+  — including agent-authored HTML — comes back `attachment` and should be
+  offered as a download, not embedded.
+- **A URL never changes meaning, but it can stop existing.** The message id in
+  the path is never reused and a stored file is never rewritten, so the response
+  carries a one-year `immutable` cache header — cache freely. What can happen is
+  a `404`: the store is capped at **512 MB**, and when a new file pushes it over,
+  the oldest messages' attachments are deleted until it fits. Nothing expires on
+  a clock, and a file is never deleted just because you fetched it; only the
+  budget evicts. Handle `404` on an old attachment as "aged out", not as an
+  error worth surfacing loudly.
+- **Eviction takes a whole turn's attachments together**, so you never get a
+  message with one working image and one broken one.
+- **History carries them too.** Turns in a `history` frame have the same
+  optional `files` array, rebuilt from the same store, so scrollback renders
+  attachments identically to the live stream. This holds for `role: "user"`
+  turns as well — a file you sent renders on scrollback exactly as it did live.
+- **A file can arrive with no caption.** `text` is `""` and `files` has entries;
+  render the attachment on its own rather than skipping the turn.
+- **Older turns may have no `files` at all.** Either their attachments predate
+  this store, or they were evicted by the budget. The turn arrives with just its
+  text — there is no tombstone, so do not render a placeholder for something you
+  never heard about.
+
+## Sending files
+
+Uploads go over HTTP, not the socket, and in two steps: stage the bytes, then
+name them on a message.
+
+**Step 1 — stage each file.** One request per file, raw bytes as the body:
+
+```
+POST http://127.0.0.1:8767/api/uploads?filename=report.pdf&token=<WEB_AUTH_TOKEN>
+Content-Type: application/octet-stream
+
+<raw bytes>
+```
+
+```jsonc
+// 200
+{ "uploadId": "up-1787139560000-9f2c1ab3", "filename": "report.pdf", "size": 20481 }
+```
+
+Not multipart — the body is the file and nothing else. Same auth as everything
+else on this server (`?token=` or `Authorization: Bearer`).
+
+**Step 2 — send the message naming them:**
+
+```jsonc
+{
+  "type": "message",
+  "conversationId": "c-1787139552093-ymww7d",
+  "text": "have a look",
+  "uploadIds": ["up-1787139560000-9f2c1ab3"]
+}
+```
+
+You get the usual `ack`, then a `message` frame with `role: "user"` carrying a
+`files` array — the same shape and the same `/api/files/` URLs as an agent
+attachment, so your own turn renders through exactly the code path that renders
+the agent's.
+
+Notes for the client:
+
+- **Split the two steps in the UI.** Stage on file-pick so you can show upload
+  progress and a removable chip, then send the ids when the user hits enter.
+  That is the whole reason uploads are not inline in the frame.
+- **`text` may be empty** when `uploadIds` is non-empty — a file with no caption
+  is a turn. A message with neither is rejected with `text or files required`.
+- **An upload id is single-use.** The bytes are consumed by the first `message`
+  frame that names it. Re-sending the same frame delivers the text again but not
+  the file — do not retry a send by replaying the frame verbatim.
+- **Unclaimed uploads expire after an hour.** Stage close to when you send. If a
+  user picks a file and wanders off, re-stage rather than reusing the old id.
+- **Limits: 32 MB per file, 64 MB per message.** An oversized body gets `413`;
+  a missing or unsafe `filename` gets `400`. The per-message budget is applied
+  while claiming, in the order you listed the ids — files past the line are
+  dropped the same way a dead id is, not rejected.
+- **A dead id does not kill the message.** If an id no longer resolves, the
+  message still sends with whatever else it had — you get an `ack`, just fewer
+  files than you attached. Compare the returned `files` against what you staged
+  if you want to warn the user.
 
 ## The flow
 
@@ -196,10 +326,19 @@ the failure belongs to a conversation. The exact strings:
 | `conversation could not be created` | The messaging group write failed |
 | `unknown conversationId — send { type: "new" } first` | `message` for a conversation that does not exist |
 | `unknown conversationId` | `rename` or `history` for a conversation that does not exist |
-
-| `text required` | `message` with empty/whitespace text |
+| `text or files required` | `message` with neither text nor resolvable `uploadIds` |
 | `title required` | `rename` with empty/whitespace title |
 | `delivery to agent failed` | The router threw; the message was not routed |
+
+The HTTP routes answer with a status code and a JSON `{ "error": ... }` body
+instead of an `error` frame:
+
+| Status | Route | Cause |
+|---|---|---|
+| `401` | any | Missing or wrong token |
+| `404` | `/api/files/...` | No such message id, filename, or the file was evicted |
+| `400` | `/api/uploads` | Missing `filename`, or a filename the store refuses |
+| `413` | `/api/uploads` | Body over the 32 MB per-file cap |
 
 ## Reconnecting
 
@@ -235,6 +374,10 @@ Changing any of these needs a NanoClaw restart. New agent groups appear in
 
 ```bash
 curl -s http://127.0.0.1:8767/api/health
+
+# stage a file for sending — the uploadId goes on the next message frame
+curl -s --data-binary @report.pdf \
+  'http://127.0.0.1:8767/api/uploads?filename=report.pdf&token=<token>'
 ```
 
 For a full round trip, connect with any WebSocket client, wait for `hello`,
