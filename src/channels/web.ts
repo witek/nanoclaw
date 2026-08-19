@@ -68,6 +68,12 @@
  * cannot set headers on a WebSocket handshake) or as an Authorization header
  * for non-browser clients. Unset means no auth — acceptable only because the
  * listener is bound to 127.0.0.1.
+ *
+ * CORS: the socket needs none (a handshake is exempt from the same-origin
+ * policy), but the `/api` routes do — a UI served from a dev server cannot
+ * otherwise preflight an upload or read the `uploadId` out of the response.
+ * Loopback origins are allowed on any port by default; WEB_ALLOWED_ORIGINS
+ * widens or pins that. See `web-cors.ts` for why this is not access control.
  */
 import { randomUUID } from 'crypto';
 import fs from 'fs';
@@ -87,6 +93,7 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { corsHeaders, handlePreflight, parseAllowedOrigins } from './web-cors.js';
 import { FILES_ROUTE, contentTypeFor, resolveStoredFile, storeOutboundFiles, type WebFileRef } from './web-files.js';
 import {
   MAX_UPLOAD_BYTES,
@@ -142,6 +149,12 @@ interface WebAdapterOptions {
    * unknown user per conversation, which `strict` then drops.
    */
   userId: string;
+  /**
+   * Origins allowed to read `/api` responses in script. Empty means the
+   * default loopback-only policy; `['*']` echoes whatever origin asks. Never
+   * consulted for auth — see `web-cors.ts`.
+   */
+  allowedOrigins?: string[];
 }
 
 function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
@@ -174,6 +187,22 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
 
   function agentList(): Array<{ id: string; name: string }> {
     return getAllAgentGroups().map((a) => ({ id: a.id, name: a.name }));
+  }
+
+  const allowedOrigins = opts.allowedOrigins ?? [];
+
+  /**
+   * Every `/api` response goes out through here so no route can forget the
+   * CORS header — a missing one does not fail loudly, it fails as an opaque
+   * `status 0` in the client, which is the shape this bug arrived in.
+   */
+  function json(req: http.IncomingMessage, res: http.ServerResponse, status: number, body: unknown): void {
+    res
+      .writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...corsHeaders(req, allowedOrigins),
+      })
+      .end(JSON.stringify(body));
   }
 
   function authorized(req: http.IncomingMessage): boolean {
@@ -430,9 +459,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
 
     const file = segments.length === 2 ? resolveStoredFile(messageId, filename) : null;
     if (!file) {
-      res
-        .writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
-        .end(JSON.stringify({ error: 'Not found' }));
+      json(req, res, 404, { error: 'Not found' });
       return;
     }
 
@@ -447,6 +474,9 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // Immutable in the strong sense: the url embeds a message id that is
       // never reused, and the store never rewrites a file in place.
       'Cache-Control': 'private, max-age=31536000, immutable',
+      // `expose` so a client fetching an attachment into a blob can still read
+      // its size and disposition; a plain <img src> never needed either.
+      ...corsHeaders(req, allowedOrigins, { expose: true }),
     };
 
     if (req.method === 'HEAD') {
@@ -506,27 +536,23 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     const url = new URL(req.url ?? '/', `http://localhost:${opts.port}`);
     const filename = url.searchParams.get('filename') ?? '';
 
-    const json = (status: number, body: unknown): void => {
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
-    };
-
     if (!filename) {
-      json(400, { error: 'filename query parameter required' });
+      json(req, res, 400, { error: 'filename query parameter required' });
       return;
     }
 
     const body = await readBody(req, MAX_UPLOAD_BYTES);
     if (!body) {
-      json(413, { error: `upload exceeds ${MAX_UPLOAD_BYTES} bytes` });
+      json(req, res, 413, { error: `upload exceeds ${MAX_UPLOAD_BYTES} bytes` });
       return;
     }
 
     const staged = stageUpload(filename, body);
     if (!staged) {
-      json(400, { error: 'upload rejected' });
+      json(req, res, 400, { error: 'upload rejected' });
       return;
     }
-    json(200, staged);
+    json(req, res, 200, staged);
   }
 
   function handleFrame(socket: WebSocket, raw: string): void {
@@ -579,14 +605,21 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       wss = new WebSocketServer({ noServer: true });
 
       server = http.createServer((req, res) => {
+        // Preflight, before auth and before routing. The browser sends it
+        // unauthenticated and against a path it has not been told exists yet,
+        // so answering per-route (or behind `authorized`) would 404/401 the
+        // upload the client is about to make.
+        if (req.method === 'OPTIONS' && (req.url ?? '/').startsWith('/api/')) {
+          handlePreflight(req, res, allowedOrigins);
+          return;
+        }
+
         // Attachments. Same token as the upgrade, because a browser cannot set
         // a header on an <img src>/<a href> either — `authorized` accepts
         // `?token=` for exactly that reason.
         if ((req.method === 'GET' || req.method === 'HEAD') && (req.url ?? '/').startsWith(FILES_ROUTE)) {
           if (!authorized(req)) {
-            res
-              .writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' })
-              .end(JSON.stringify({ error: 'Unauthorized' }));
+            json(req, res, 401, { error: 'Unauthorized' });
             return;
           }
           serveFile(req, res);
@@ -597,9 +630,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
         // this server; the bytes are staged until a `message` frame claims them.
         if (req.method === 'POST' && (req.url ?? '/').startsWith(UPLOADS_ROUTE)) {
           if (!authorized(req)) {
-            res
-              .writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' })
-              .end(JSON.stringify({ error: 'Unauthorized' }));
+            json(req, res, 401, { error: 'Unauthorized' });
             return;
           }
           void handleUpload(req, res);
@@ -609,19 +640,15 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
         // Lets the client (and a human with curl) check the channel is up
         // before attempting an upgrade.
         if (req.method === 'GET' && (req.url ?? '/').startsWith('/api/health')) {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(
-            JSON.stringify({
-              ok: true,
-              protocol: PROTOCOL_VERSION,
-              clients: sockets.size,
-              conversations: conversations.size,
-            }),
-          );
+          json(req, res, 200, {
+            ok: true,
+            protocol: PROTOCOL_VERSION,
+            clients: sockets.size,
+            conversations: conversations.size,
+          });
           return;
         }
-        res
-          .writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' })
-          .end(JSON.stringify({ error: 'Not found' }));
+        json(req, res, 404, { error: 'Not found' });
       });
 
       server.on('upgrade', (req, socket, head) => {
@@ -717,7 +744,13 @@ function extractText(content: unknown): string {
 
 registerChannelAdapter(CHANNEL, {
   factory: () => {
-    const env = readEnvFile(['WEB_ENABLED', 'WEB_CHANNEL_PORT', 'WEB_AUTH_TOKEN', 'WEB_USER_ID']);
+    const env = readEnvFile([
+      'WEB_ENABLED',
+      'WEB_CHANNEL_PORT',
+      'WEB_AUTH_TOKEN',
+      'WEB_USER_ID',
+      'WEB_ALLOWED_ORIGINS',
+    ]);
     const enabled = process.env.WEB_ENABLED || env.WEB_ENABLED;
     if (!enabled || enabled === 'false') return null;
 
@@ -725,8 +758,9 @@ registerChannelAdapter(CHANNEL, {
     const port = parseInt(portStr, 10);
     const authToken = process.env.WEB_AUTH_TOKEN || env.WEB_AUTH_TOKEN || null;
     const userId = process.env.WEB_USER_ID || env.WEB_USER_ID || 'default';
+    const allowedOrigins = parseAllowedOrigins(process.env.WEB_ALLOWED_ORIGINS || env.WEB_ALLOWED_ORIGINS);
 
-    return createWebAdapter({ port, authToken, userId });
+    return createWebAdapter({ port, authToken, userId, allowedOrigins });
   },
   defaults: WEB_DEFAULTS,
 });

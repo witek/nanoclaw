@@ -54,6 +54,37 @@ GET /api/health → { "ok": true, "protocol": 7, "clients": 1, "conversations": 
 The other two carry attachments — see [Files](#files) and
 [Sending files](#sending-files).
 
+### Which origins the HTTP routes work from
+
+The WebSocket is exempt from the same-origin policy, so the socket connects
+from anywhere. The `/api` routes are not, and they answer CORS:
+
+- **Loopback origins are allowed by default**, on any port and on either
+  scheme — `http://localhost:5173`, `http://127.0.0.1:3000`. A UI in
+  development needs no configuration.
+- **Anywhere else needs `WEB_ALLOWED_ORIGINS`** — a comma-separated list of
+  exact origins (`https://ui.example.com`), or `*` to echo whatever asks.
+  Setting it *replaces* the loopback default rather than adding to it, so
+  include your dev origin if you still want it.
+
+A disallowed origin gets a normal response with no `Access-Control-*` header,
+which the browser turns into an opaque failure: `status 0`, no readable body,
+no useful console error beyond the CORS notice. If uploads fail that way while
+`curl` succeeds, this is what to check first.
+
+Two notes on what the policy is and is not:
+
+- **It is not the access control.** The token is. No response here is
+  credentialed in the CORS sense (auth never rides on a cookie), so
+  `Access-Control-Allow-Credentials` is never sent and an allowed origin still
+  has to know the token. What the default buys is that a random page cannot
+  read `/api/health` from the operator's browser.
+- **Rendering an attachment never needed any of this.** `<img src>` and
+  `<audio src>` are subresource loads, not scripted reads. Only `fetch`/`XHR`
+  against `/api/` is affected — including a `fetch` of `/api/files/` done to
+  build a blob URL, which is why those responses expose `Content-Length`,
+  `Content-Type` and `Content-Disposition`.
+
 ## Protocol
 
 All frames are JSON text. Every frame that concerns a conversation carries
@@ -235,7 +266,9 @@ Notes for the client:
 - **Unclaimed uploads expire after an hour.** Stage close to when you send. If a
   user picks a file and wanders off, re-stage rather than reusing the old id.
 - **Limits: 32 MB per file, 64 MB per message.** An oversized body gets `413`;
-  a missing or unsafe `filename` gets `400`. The per-message budget is applied
+  a missing or unsafe `filename` gets `400`, and so does an empty body — the
+  store refuses a zero-length file, and the `400` does not tell you which of
+  the three it was. The per-message budget is applied
   while claiming, in the order you listed the ids — files past the line are
   dropped the same way a dead id is, not rejected.
 - **A dead id does not kill the message.** If an id no longer resolves, the
@@ -337,7 +370,7 @@ instead of an `error` frame:
 |---|---|---|
 | `401` | any | Missing or wrong token |
 | `404` | `/api/files/...` | No such message id, filename, or the file was evicted |
-| `400` | `/api/uploads` | Missing `filename`, or a filename the store refuses |
+| `400` | `/api/uploads` | Missing `filename`, a filename the store refuses, or a zero-length body |
 | `413` | `/api/uploads` | Body over the 32 MB per-file cap |
 
 ## Reconnecting
@@ -366,6 +399,7 @@ Set in NanoClaw's `.env`; the adapter reads them at startup.
 | `WEB_CHANNEL_PORT` | `8767` | Listen port, always on `127.0.0.1` |
 | `WEB_AUTH_TOKEN` | none | Shared token; unset disables auth |
 | `WEB_USER_ID` | `default` | Handle half of the operator identity `web:<id>` |
+| `WEB_ALLOWED_ORIGINS` | loopback | Comma-separated origins allowed to read the `/api` routes in script; `*` echoes any. Replaces the loopback default |
 
 Changing any of these needs a NanoClaw restart. New agent groups appear in
 `hello.agents` on the next reconnect — no restart needed.
