@@ -184,8 +184,8 @@ describe('web channel HTTP routes under CORS', () => {
     const res = await request(
       port,
       'POST',
-      '/api/uploads?filename=a.txt&token=secret',
-      { Origin: ORIGIN, 'Content-Type': 'application/octet-stream' },
+      '/api/uploads?filename=a.txt',
+      { Origin: ORIGIN, 'Content-Type': 'application/octet-stream', Authorization: 'Bearer secret' },
       Buffer.from('hi'),
     );
     expect(res.status).toBe(200);
@@ -207,7 +207,10 @@ describe('web channel HTTP routes under CORS', () => {
     expect(unauthorized.status).toBe(401);
     expect(unauthorized.headers['access-control-allow-origin']).toBe(ORIGIN);
 
-    const missing = await request(port, 'GET', '/api/files/nope/none.txt?token=secret', { Origin: ORIGIN });
+    const missing = await request(port, 'GET', '/api/files/nope/none.txt', {
+      Origin: ORIGIN,
+      Authorization: 'Bearer secret',
+    });
     expect(missing.status).toBe(404);
     expect(missing.headers['access-control-allow-origin']).toBe(ORIGIN);
   });

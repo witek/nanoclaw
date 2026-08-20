@@ -11,15 +11,16 @@
  *   - The upload's `uploadId` is read *in script*, so the response needs
  *     `Access-Control-Allow-Origin` or the body is withheld from the page.
  *
- * `GET /api/files/` needs neither when it is consumed as an `<img src>` — a
- * rendered subresource is not a scripted read — so inbound attachments kept
- * working throughout. It is covered here anyway, because a client that fetches
- * an attachment to make a blob URL out of it is doing a scripted read.
+ * `GET /api/files/` needs all of it: a subresource carries no `Authorization`
+ * header, so a browser client has to fetch the bytes in script and make a blob
+ * URL of them, and a scripted read is exactly what CORS governs.
  *
  * WHAT THE POLICY IS NOT DOING: it is not the access control. Auth is a token
- * on the query string or an `Authorization` header — never a cookie — so no
- * response here is credentialed in the CORS sense, and an allowed origin still
- * has to know the token to do anything. `Access-Control-Allow-Credentials` is
+ * in an `Authorization` header — never a cookie, and never the query string —
+ * so no response here is credentialed in the CORS sense, and an allowed origin
+ * still has to know the token to do anything. Keeping it out of ambient
+ * credentials is also what keeps CSRF off the table: an attacker page cannot
+ * forge a request it has to attach a secret header to. `Access-Control-Allow-Credentials` is
  * therefore never sent; sending it would be the one change that makes a
  * permissive origin genuinely dangerous.
  *
@@ -37,8 +38,9 @@ const ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS';
 
 /**
  * Request headers a client may set. `content-type` is what forces the
- * preflight in the first place; `authorization` is for non-browser clients and
- * for a browser client that prefers the header form over `?token=`.
+ * preflight in the first place; `authorization` carries the token — it is the
+ * only accepted form on these routes, so allowing it here is load-bearing, not
+ * a convenience for non-browser clients.
  */
 const ALLOWED_HEADERS = 'content-type, authorization';
 

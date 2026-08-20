@@ -4,6 +4,7 @@ All notable changes to NanoClaw will be documented in this file.
 
 ## [Unreleased]
 
+- [BREAKING] **The web channel no longer accepts its auth token in a URL (protocol 8).** `?token=<WEB_AUTH_TOKEN>` is rejected on the WebSocket upgrade and on both `/api` routes — a URL-borne credential leaks through browser history, `Referer`, and access logs, and this token is the whole access control on the port. The token is now an `Authorization: Bearer` header everywhere, plus a `bearer.<base64url token>` entry in `Sec-WebSocket-Protocol` on the upgrade, which is the one surface a browser cannot set a header on. Token comparison is now constant-time. **Migration:** update the browser client per the table in [docs/web-channel.md](docs/web-channel.md) — dial with `new WebSocket(url, ['nanoclaw', 'bearer.' + base64url(token)])`, and fetch attachments with the bearer header into a blob URL instead of pointing `<img src>` at a tokenized URL. There is no deprecation window; an un-updated client gets `401` at the upgrade.
 - **New NanoClaw installs now use OneCLI gateway 1.41.0.** Existing 1.36.0 gateways remain compatible because NanoClaw does not depend on any 1.41-only behavior. See [the OneCLI upgrade guide](docs/onecli-upgrades.md) to upgrade an existing gateway.
 
 ## [2.2.0] - 2026-08-13

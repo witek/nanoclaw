@@ -6,7 +6,27 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **7**.
+Adapter source: `src/channels/web.ts`. Protocol version: **8**.
+
+> **Breaking change in protocol 8 — the token moved out of the URL.**
+> `?token=<WEB_AUTH_TOKEN>` is no longer accepted anywhere: not on the upgrade,
+> not on `/api/files/`, not on `/api/uploads`. A client that still sends it gets
+> `401` at the upgrade and on every route. There is no deprecation window.
+>
+> A URL is the wrong place for a credential — it lands in browser history, in
+> the `Referer` of any outbound request, in proxy and server access logs, and in
+> the shell history of anyone who copies an example — and this token is the
+> whole access control on the port.
+>
+> **To migrate a client:**
+>
+> | Was | Is now |
+> |---|---|
+> | `new WebSocket('ws://…/?token=T')` | `new WebSocket('ws://…', ['nanoclaw', 'bearer.' + base64url(T)])` |
+> | `<img src="/api/files/…?token=T">` | `fetch('/api/files/…', { headers: { Authorization: 'Bearer ' + T } })` → `URL.createObjectURL(blob)` |
+> | `POST /api/uploads?filename=f&token=T` | `POST /api/uploads?filename=f` with `Authorization: Bearer T` |
+>
+> Nothing else about protocol 8 differs from 7 — the frame shapes are unchanged.
 
 ## The one idea you need
 
@@ -27,15 +47,32 @@ Two consequences that shape the UI:
 
 ## Connecting
 
-```
-ws://127.0.0.1:8767/?token=<WEB_AUTH_TOKEN>
+```js
+new WebSocket('ws://127.0.0.1:8767/', ['nanoclaw', `bearer.${base64url(WEB_AUTH_TOKEN)}`]);
 ```
 
-The listener binds to `127.0.0.1` only. Auth is a shared token:
+The listener binds to `127.0.0.1` only. Auth is a shared token, and it never
+travels in a URL. There are exactly two ways to present it:
 
-- `?token=<token>` on the upgrade URL — use this from a browser, which cannot
-  set headers on a WebSocket handshake.
-- `Authorization: Bearer <token>` — available to non-browser clients.
+- **A subprotocol pair, for browsers.** `new WebSocket(url, protocols)` is the
+  only hook a browser gives you for sending anything extra on a handshake, and
+  the protocols travel in the `Sec-WebSocket-Protocol` *header*. Offer two: the
+  literal `nanoclaw`, and `bearer.<base64url of the token>`. The server checks
+  the second and selects the first, so the credential is never echoed back in
+  the `101` response.
+
+  base64url (not plain base64, no `=` padding) because a subprotocol has to be
+  an HTTP token — `=` and `/` are not legal in one, and the browser throws
+  `SyntaxError` on an invalid value before it ever dials:
+
+  ```js
+  const base64url = (s) =>
+    btoa(String.fromCharCode(...new TextEncoder().encode(s)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  ```
+
+- **`Authorization: Bearer <token>`**, for non-browser clients that can set
+  handshake headers, and for every `/api` route including from a browser.
 
 A bad or missing token gets `HTTP/1.1 401` at the upgrade, before any frames.
 In the browser that surfaces only as a failed connection with no close reason,
@@ -48,7 +85,7 @@ Three plain-HTTP routes exist alongside the socket. One is a pre-flight check,
 useful for a health badge:
 
 ```
-GET /api/health → { "ok": true, "protocol": 7, "clients": 1, "conversations": 4 }
+GET /api/health → { "ok": true, "protocol": 8, "clients": 1, "conversations": 4 }
 ```
 
 The other two carry attachments — see [Files](#files) and
@@ -75,15 +112,17 @@ no useful console error beyond the CORS notice. If uploads fail that way while
 Two notes on what the policy is and is not:
 
 - **It is not the access control.** The token is. No response here is
-  credentialed in the CORS sense (auth never rides on a cookie), so
-  `Access-Control-Allow-Credentials` is never sent and an allowed origin still
-  has to know the token. What the default buys is that a random page cannot
-  read `/api/health` from the operator's browser.
-- **Rendering an attachment never needed any of this.** `<img src>` and
-  `<audio src>` are subresource loads, not scripted reads. Only `fetch`/`XHR`
-  against `/api/` is affected — including a `fetch` of `/api/files/` done to
-  build a blob URL, which is why those responses expose `Content-Length`,
-  `Content-Type` and `Content-Disposition`.
+  credentialed in the CORS sense (auth rides on a header, never on a cookie or
+  the query string), so `Access-Control-Allow-Credentials` is never sent and an
+  allowed origin still has to know the token. Keeping the credential out of
+  ambient state is also what keeps CSRF off the table. What the default buys is
+  that a random page cannot read `/api/health` from the operator's browser.
+- **Attachments need all of it.** Since protocol 8 the only way to authenticate
+  a `/api/files/` request is the `Authorization` header, and a subresource load
+  (`<img src>`, `<audio src>`) cannot carry one — so you `fetch` the bytes and
+  build a blob URL, which is a scripted read and therefore CORS-governed. That
+  is why those responses expose `Content-Length`, `Content-Type` and
+  `Content-Disposition`.
 
 ## Protocol
 
@@ -174,16 +213,22 @@ URL on this same server:
 ```
 
 `url` is host-relative — resolve it against the same origin you opened the
-socket on, and append the token:
+socket on, and fetch it with the bearer header:
 
 ```
-GET http://127.0.0.1:8767/api/files/<messageId>/<filename>?token=<WEB_AUTH_TOKEN>
+GET http://127.0.0.1:8767/api/files/<messageId>/<filename>
+Authorization: Bearer <WEB_AUTH_TOKEN>
 ```
 
-Auth works exactly as it does on the upgrade: `?token=` or an `Authorization:
-Bearer` header. The query form is the one that matters in a browser, since you
-cannot set a header on an `<img src>` or a download link. Without it you get
-`401`; for a file that does not exist, `404`.
+The header is the only accepted form. A browser cannot put one on an `<img src>`
+or a download link, so fetch the bytes in script and render the blob:
+
+```js
+const res = await fetch(file.url, { headers: { Authorization: `Bearer ${token}` } });
+img.src = URL.createObjectURL(await res.blob());   // revoke it when the node goes away
+```
+
+Without the header you get `401`; for a file that does not exist, `404`.
 
 Notes for the client:
 
@@ -223,7 +268,8 @@ name them on a message.
 **Step 1 — stage each file.** One request per file, raw bytes as the body:
 
 ```
-POST http://127.0.0.1:8767/api/uploads?filename=report.pdf&token=<WEB_AUTH_TOKEN>
+POST http://127.0.0.1:8767/api/uploads?filename=report.pdf
+Authorization: Bearer <WEB_AUTH_TOKEN>
 Content-Type: application/octet-stream
 
 <raw bytes>
@@ -235,7 +281,7 @@ Content-Type: application/octet-stream
 ```
 
 Not multipart — the body is the file and nothing else. Same auth as everything
-else on this server (`?token=` or `Authorization: Bearer`).
+else on this server: `Authorization: Bearer`.
 
 **Step 2 — send the message naming them:**
 
@@ -368,7 +414,7 @@ instead of an `error` frame:
 
 | Status | Route | Cause |
 |---|---|---|
-| `401` | any | Missing or wrong token |
+| `401` | any | Missing or wrong token — including a token sent as `?token=`, which protocol 8 ignores |
 | `404` | `/api/files/...` | No such message id, filename, or the file was evicted |
 | `400` | `/api/uploads` | Missing `filename`, a filename the store refuses, or a zero-length body |
 | `413` | `/api/uploads` | Body over the 32 MB per-file cap |
@@ -377,7 +423,7 @@ instead of an `error` frame:
 
 The adapter holds no per-connection state, so reconnecting is cheap:
 
-1. Dial the socket again with the token.
+1. Dial the socket again with the same subprotocol pair.
 2. Take the fresh `hello` as truth for the sidebar and agent list — conversations
    may have been created or renamed while you were away.
 3. For the visible conversation, send `history` with no `beforeSeq` to get the
@@ -397,7 +443,7 @@ Set in NanoClaw's `.env`; the adapter reads them at startup.
 |---|---|---|
 | `WEB_ENABLED` | — | Must be `true` (any value other than unset/`false`) or the channel never starts |
 | `WEB_CHANNEL_PORT` | `8767` | Listen port, always on `127.0.0.1` |
-| `WEB_AUTH_TOKEN` | none | Shared token; unset disables auth |
+| `WEB_AUTH_TOKEN` | none | Shared token, presented as a header or subprotocol — never in a URL; unset disables auth |
 | `WEB_USER_ID` | `default` | Handle half of the operator identity `web:<id>` |
 | `WEB_ALLOWED_ORIGINS` | loopback | Comma-separated origins allowed to read the `/api` routes in script; `*` echoes any. Replaces the loopback default |
 
@@ -410,8 +456,8 @@ Changing any of these needs a NanoClaw restart. New agent groups appear in
 curl -s http://127.0.0.1:8767/api/health
 
 # stage a file for sending — the uploadId goes on the next message frame
-curl -s --data-binary @report.pdf \
-  'http://127.0.0.1:8767/api/uploads?filename=report.pdf&token=<token>'
+curl -s --data-binary @report.pdf -H 'Authorization: Bearer <token>' \
+  'http://127.0.0.1:8767/api/uploads?filename=report.pdf'
 ```
 
 For a full round trip, connect with any WebSocket client, wait for `hello`,

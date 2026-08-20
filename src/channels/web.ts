@@ -45,8 +45,8 @@
  *
  * Attachments ride as `files: [{ filename, size, url }]` on `message` frames
  * (and on history turns), in BOTH directions. The bytes are never in the
- * frame — the client GETs the url off this same server, authenticating the
- * same way it did the upgrade. They are stored under `data/web-files/`; see
+ * frame — the client GETs the url off this same server with the same bearer
+ * header it uses on the other `/api` routes. They are stored under `data/web-files/`; see
  * `web-files.ts` for the retention rules.
  *
  * Sending a file goes the other way round, over HTTP rather than the socket:
@@ -64,9 +64,12 @@
  * would stall acks and typing behind it. Text may be empty when files are
  * present: a file with no caption is still a turn.
  *
- * Auth: WEB_AUTH_TOKEN, presented as `?token=` on the upgrade URL (browsers
- * cannot set headers on a WebSocket handshake) or as an Authorization header
- * for non-browser clients. Unset means no auth — acceptable only because the
+ * Auth: WEB_AUTH_TOKEN, presented as `Authorization: Bearer <token>` on every
+ * `/api` route, and on the upgrade as a `bearer.<base64url token>` entry in
+ * `Sec-WebSocket-Protocol` (a browser cannot set headers on a WebSocket
+ * handshake, but it can name subprotocols). Never on the query string: a URL
+ * leaks through history, `Referer`, and access logs, and this token is the
+ * whole access control. Unset means no auth — acceptable only because the
  * listener is bound to 127.0.0.1.
  *
  * CORS: the socket needs none (a handshake is exempt from the same-origin
@@ -75,7 +78,7 @@
  * Loopback origins are allowed on any port by default; WEB_ALLOWED_ORIGINS
  * widens or pins that. See `web-cors.ts` for why this is not access control.
  */
-import { randomUUID } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import http from 'http';
 
@@ -110,8 +113,29 @@ import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, Out
 const HISTORY_LIMIT_DEFAULT = 100;
 const HISTORY_LIMIT_MAX = 500;
 
-/** Bumped only on a breaking frame-shape change, so the client can refuse. */
-const PROTOCOL_VERSION = 7;
+/** Bumped only on a breaking frame-shape change, so the client can refuse.
+ *  8 dropped `?token=` auth: the credential is a header or a subprotocol now. */
+const PROTOCOL_VERSION = 8;
+
+/**
+ * The subprotocol the server selects on a successful upgrade, and the prefix of
+ * the credential-bearing one the client offers alongside it. Selecting the
+ * former is what keeps the latter out of the 101 response: `ws` echoes the
+ * FIRST offered protocol when no `handleProtocols` hook is given, which would
+ * put the token straight into a response header.
+ */
+const WS_SUBPROTOCOL = 'nanoclaw';
+const WS_BEARER_PREFIX = 'bearer.';
+
+/** Parse `Sec-WebSocket-Protocol` into the list of offered subprotocols. */
+function offeredProtocols(req: http.IncomingMessage): string[] {
+  const raw = req.headers['sec-websocket-protocol'];
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
 
 /** Channel type + registry key. Every conversation is a messaging group of
  *  this type; the platform_id distinguishes them. */
@@ -205,11 +229,54 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       .end(JSON.stringify(body));
   }
 
+  /**
+   * Constant-time compare, so a wrong guess cannot be narrowed a byte at a
+   * time off the response latency. Length is compared first because
+   * `timingSafeEqual` throws on a mismatch — that leaks the length and
+   * nothing else, which is already public in any deployment that documents
+   * how the token is generated.
+   */
+  function tokenMatches(presented: string): boolean {
+    if (!opts.authToken) return false;
+    const a = Buffer.from(presented, 'utf8');
+    const b = Buffer.from(opts.authToken, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  /** `Authorization: Bearer <token>` — the only accepted form on `/api`. */
+  function bearerHeader(req: http.IncomingMessage): boolean {
+    const header = req.headers['authorization'];
+    if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
+    return tokenMatches(header.slice('Bearer '.length));
+  }
+
   function authorized(req: http.IncomingMessage): boolean {
     if (!opts.authToken) return true;
-    if (req.headers['authorization'] === `Bearer ${opts.authToken}`) return true;
-    const url = new URL(req.url ?? '/', `http://localhost:${opts.port}`);
-    return url.searchParams.get('token') === opts.authToken;
+    return bearerHeader(req);
+  }
+
+  /**
+   * The upgrade is the one surface a browser cannot put a header on:
+   * `new WebSocket(url)` takes no headers. It CAN name subprotocols, and those
+   * travel in `Sec-WebSocket-Protocol` — a request header, not a URL — so that
+   * is where the credential rides:
+   *
+   *   new WebSocket(url, [WS_SUBPROTOCOL, `bearer.${base64url(token)}`])
+   *
+   * base64url because a subprotocol has to be an HTTP token (`=` and `/` are
+   * not token characters, and a browser throws SyntaxError on an invalid one),
+   * so a raw token of arbitrary shape cannot be sent literally.
+   *
+   * Non-browser clients skip all of it and send the header.
+   */
+  function authorizedUpgrade(req: http.IncomingMessage): boolean {
+    if (!opts.authToken) return true;
+    if (bearerHeader(req)) return true;
+    return offeredProtocols(req).some(
+      (p) =>
+        p.startsWith(WS_BEARER_PREFIX) &&
+        tokenMatches(Buffer.from(p.slice(WS_BEARER_PREFIX.length), 'base64url').toString('utf8')),
+    );
   }
 
   function send(socket: WebSocket, frame: unknown): void {
@@ -602,7 +669,13 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     async setup(config: ChannelSetup): Promise<void> {
       setupConfig = config;
       loadConversations();
-      wss = new WebSocketServer({ noServer: true });
+      // `handleProtocols` is load-bearing, not decoration — see WS_SUBPROTOCOL.
+      // Returning false sends no `Sec-WebSocket-Protocol` at all, which is
+      // valid and what a non-browser client (offering none) already gets.
+      wss = new WebSocketServer({
+        noServer: true,
+        handleProtocols: (protocols) => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
+      });
 
       server = http.createServer((req, res) => {
         // Preflight, before auth and before routing. The browser sends it
@@ -614,9 +687,9 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
           return;
         }
 
-        // Attachments. Same token as the upgrade, because a browser cannot set
-        // a header on an <img src>/<a href> either — `authorized` accepts
-        // `?token=` for exactly that reason.
+        // Attachments. `Authorization: Bearer` like every other `/api` route —
+        // which means a browser has to fetch the bytes in script and make a
+        // blob URL of them, because an <img src>/<a href> carries no header.
         if ((req.method === 'GET' || req.method === 'HEAD') && (req.url ?? '/').startsWith(FILES_ROUTE)) {
           if (!authorized(req)) {
             json(req, res, 401, { error: 'Unauthorized' });
@@ -652,7 +725,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       });
 
       server.on('upgrade', (req, socket, head) => {
-        if (!authorized(req)) {
+        if (!authorizedUpgrade(req)) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;

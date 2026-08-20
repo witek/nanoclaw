@@ -43,11 +43,12 @@ async function httpGet(
   port: number,
   urlPath: string,
   method: 'GET' | 'HEAD' = 'GET',
+  headers: http.OutgoingHttpHeaders = {},
 ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
   return new Promise((resolve, reject) => {
     // agent:false — the default global agent keeps the socket alive, which
     // makes the adapter's server.close() in teardown block for seconds.
-    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, agent: false }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, agent: false, headers }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c as Buffer));
       res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -81,12 +82,20 @@ async function getFreePort(): Promise<number> {
 }
 
 /** Connect and collect frames; `next()` awaits the next frame to arrive. */
-function connect(url: string): {
+/** The credential half of the subprotocol pair, as a browser client builds it. */
+function bearerValue(token: string): string {
+  return Buffer.from(token, 'utf8').toString('base64url');
+}
+
+function connect(
+  url: string,
+  protocols?: string | string[],
+): {
   socket: WebSocket;
   open: Promise<void>;
   next(): Promise<Record<string, unknown>>;
 } {
-  const socket = new WebSocket(url);
+  const socket = new WebSocket(url, protocols);
   const queue: Array<Record<string, unknown>> = [];
   let wake: (() => void) | null = null;
 
@@ -171,7 +180,7 @@ describe('web channel adapter', () => {
 
   it('offers the available agents and no conversations yet', async () => {
     const { client, hello } = await connected(port);
-    expect(hello).toMatchObject({ type: 'hello', protocol: 7, conversations: [] });
+    expect(hello).toMatchObject({ type: 'hello', protocol: 8, conversations: [] });
     expect(hello.agents).toEqual(
       expect.arrayContaining([
         { id: 'ag-nano', name: 'Nano' },
@@ -480,28 +489,55 @@ describe('web channel adapter auth', () => {
 
   afterEach(() => closeDb());
 
-  it('rejects an upgrade without the token and accepts one with it', async () => {
+  it('rejects an upgrade without the token and accepts the bearer subprotocol', async () => {
     const port = await getFreePort();
     const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
     await adapter.setup(makeSetup());
 
     await expect(connect(`ws://127.0.0.1:${port}`).open).rejects.toThrow();
+    // The query parameter is gone, not merely deprecated.
+    await expect(connect(`ws://127.0.0.1:${port}/?token=secret`).open).rejects.toThrow();
+    // Naming the plain subprotocol proves nothing without the credential.
+    await expect(connect(`ws://127.0.0.1:${port}`, ['nanoclaw']).open).rejects.toThrow();
 
-    const client = connect(`ws://127.0.0.1:${port}/?token=secret`);
+    const client = connect(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue('secret')}`]);
     await client.open;
-    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 7 });
+    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 8 });
+    // The credential-bearing subprotocol must not come back in the 101 — the
+    // server selects the plain one, or the token lands in a response header.
+    expect(client.socket.protocol).toBe('nanoclaw');
     client.socket.close();
 
     await adapter.teardown();
   });
 
-  it('gates the file route on the same token as the upgrade', async () => {
+  it('accepts an Authorization header on the upgrade, for non-browser clients', async () => {
+    const port = await getFreePort();
+    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    await adapter.setup(makeSetup());
+
+    // `ws` in Node can do what a browser cannot: set the header directly.
+    const withHeader = new WebSocket(`ws://127.0.0.1:${port}`, {
+      headers: { Authorization: 'Bearer secret' },
+    });
+    await new Promise<void>((resolve, reject) => {
+      withHeader.once('open', () => resolve());
+      withHeader.once('error', reject);
+    });
+    // No subprotocol offered, so none selected.
+    expect(withHeader.protocol).toBe('');
+    withHeader.close();
+
+    await adapter.teardown();
+  });
+
+  it('gates the file route on the bearer header, not a query parameter', async () => {
     const port = await getFreePort();
     const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
     await adapter.setup(makeSetup());
     seedAgent('ag-nano', 'Nano');
 
-    const client = connect(`ws://127.0.0.1:${port}/?token=secret`);
+    const client = connect(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue('secret')}`]);
     await client.open;
     await client.next(); // hello
     const id = await newConversation(client, 'ag-nano');
@@ -514,9 +550,10 @@ describe('web channel adapter auth', () => {
     const url = frame.files[0].url;
 
     expect((await httpGet(port, url)).status).toBe(401);
-    // A browser cannot set a header on an <img src>, so the query parameter is
-    // the load-bearing form here — same as on the upgrade.
-    const ok = await httpGet(port, `${url}?token=secret`);
+    expect((await httpGet(port, `${url}?token=secret`)).status).toBe(401);
+    // A browser cannot set a header on an <img src>, so it fetches the bytes in
+    // script and makes a blob URL of them — which is this request.
+    const ok = await httpGet(port, url, 'GET', { Authorization: 'Bearer secret' });
     expect(ok.status).toBe(200);
     expect(ok.body.toString()).toBe('hello');
 
@@ -531,6 +568,7 @@ async function httpPost(
   port: number,
   urlPath: string,
   body: Buffer,
+  extraHeaders: http.OutgoingHttpHeaders = {},
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -540,7 +578,7 @@ async function httpPost(
         path: urlPath,
         method: 'POST',
         agent: false,
-        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length },
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length, ...extraHeaders },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -741,7 +779,10 @@ describe('web channel upload auth', () => {
     await adapter.setup(makeSetup());
 
     expect((await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'))).status).toBe(401);
-    const ok = await httpPost(port, '/api/uploads?filename=a.txt&token=secret', Buffer.from('x'));
+    expect((await httpPost(port, '/api/uploads?filename=a.txt&token=secret', Buffer.from('x'))).status).toBe(401);
+    const ok = await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'), {
+      Authorization: 'Bearer secret',
+    });
     expect(ok.status).toBe(200);
 
     await adapter.teardown();
