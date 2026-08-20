@@ -26,6 +26,12 @@ Adapter source: `src/channels/web.ts`. Protocol version: **8**.
 > | `<img src="/api/files/…?token=T">` | `fetch('/api/files/…', { headers: { Authorization: 'Bearer ' + T } })` → `URL.createObjectURL(blob)` |
 > | `POST /api/uploads?filename=f&token=T` | `POST /api/uploads?filename=f` with `Authorization: Bearer T` |
 >
+> Two related changes ship with it. **`WEB_AUTH_TOKEN` unset no longer means no
+> auth** — the adapter generates one into `data/web-auth-token` instead of
+> leaving the port open — and **the upgrade now refuses a browser `Origin`
+> outside the CORS allowlist**, so a UI served from a non-loopback origin needs
+> `WEB_ALLOWED_ORIGINS` for the socket as well as the `/api` routes.
+>
 > Nothing else about protocol 8 differs from 7 — the frame shapes are unchanged.
 
 ## The one idea you need
@@ -78,8 +84,21 @@ A bad or missing token gets `HTTP/1.1 401` at the upgrade, before any frames.
 In the browser that surfaces only as a failed connection with no close reason,
 so treat "connection failed immediately" as "probably the token".
 
-If `WEB_AUTH_TOKEN` is unset the adapter accepts everything. That is only safe
-because of the loopback bind.
+**There is no unauthenticated mode.** If `WEB_AUTH_TOKEN` is unset, the adapter
+generates a token on first start and keeps it in `data/web-auth-token` (mode
+`0600`) — `cat` that file to get it. It is stable across restarts, and setting
+`WEB_AUTH_TOKEN` later takes precedence and leaves the file unused.
+
+The loopback bind is not a substitute. A WebSocket handshake is exempt from the
+same-origin policy, so any page the operator happens to visit can dial
+`127.0.0.1:8767`; on an open port it could read every conversation and speak as
+them.
+
+For the same reason the upgrade also checks `Origin`. A browser stamps it on the
+handshake and a page cannot forge it, so an origin outside the allowlist below
+is refused even with a valid token. A client that sends no `Origin` at all
+(curl, a native app) is governed by the token alone — a page cannot suppress the
+header, so this is not a way around the check.
 
 Three plain-HTTP routes exist alongside the socket. One is a pre-flight check,
 useful for a health badge:
@@ -415,6 +434,7 @@ instead of an `error` frame:
 | Status | Route | Cause |
 |---|---|---|
 | `401` | any | Missing or wrong token — including a token sent as `?token=`, which protocol 8 ignores |
+| `401` | upgrade | A browser `Origin` outside the allowlist, even with a valid token |
 | `404` | `/api/files/...` | No such message id, filename, or the file was evicted |
 | `400` | `/api/uploads` | Missing `filename`, a filename the store refuses, or a zero-length body |
 | `413` | `/api/uploads` | Body over the 32 MB per-file cap |
@@ -443,7 +463,7 @@ Set in NanoClaw's `.env`; the adapter reads them at startup.
 |---|---|---|
 | `WEB_ENABLED` | — | Must be `true` (any value other than unset/`false`) or the channel never starts |
 | `WEB_CHANNEL_PORT` | `8767` | Listen port, always on `127.0.0.1` |
-| `WEB_AUTH_TOKEN` | none | Shared token, presented as a header or subprotocol — never in a URL; unset disables auth |
+| `WEB_AUTH_TOKEN` | generated | Shared token, presented as a header or subprotocol — never in a URL. Unset generates one into `data/web-auth-token`; it never disables auth |
 | `WEB_USER_ID` | `default` | Handle half of the operator identity `web:<id>` |
 | `WEB_ALLOWED_ORIGINS` | loopback | Comma-separated origins allowed to read the `/api` routes in script; `*` echoes any. Replaces the loopback default |
 

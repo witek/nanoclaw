@@ -19,7 +19,7 @@ import { createAgentGroup } from '../db/agent-groups.js';
 import { closeDb, initTestDb } from '../db/connection.js';
 import { getMessagingGroupAgents, getMessagingGroupsByChannel } from '../db/messaging-groups.js';
 import { runMigrations } from '../db/migrations/index.js';
-import { createWebAdapter } from './web.js';
+import { createWebAdapter, resolveAuthToken } from './web.js';
 import type { ChannelAdapter, ChannelSetup } from './adapter.js';
 
 vi.mock('../log.js', () => ({
@@ -43,7 +43,7 @@ async function httpGet(
   port: number,
   urlPath: string,
   method: 'GET' | 'HEAD' = 'GET',
-  headers: http.OutgoingHttpHeaders = {},
+  headers: http.OutgoingHttpHeaders = { Authorization: `Bearer ${TEST_TOKEN}` },
 ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
   return new Promise((resolve, reject) => {
     // agent:false — the default global agent keeps the socket alive, which
@@ -82,6 +82,9 @@ async function getFreePort(): Promise<number> {
 }
 
 /** Connect and collect frames; `next()` awaits the next frame to arrive. */
+/** Every adapter in this suite is authenticated — there is no no-auth mode. */
+const TEST_TOKEN = 'secret';
+
 /** The credential half of the subprotocol pair, as a browser client builds it. */
 function bearerValue(token: string): string {
   return Buffer.from(token, 'utf8').toString('base64url');
@@ -89,7 +92,7 @@ function bearerValue(token: string): string {
 
 function connect(
   url: string,
-  protocols?: string | string[],
+  protocols: string | string[] = ['nanoclaw', `bearer.${bearerValue(TEST_TOKEN)}`],
 ): {
   socket: WebSocket;
   open: Promise<void>;
@@ -167,7 +170,7 @@ describe('web channel adapter', () => {
     seedAgent('ag-nano', 'Nano');
     seedAgent('ag-scout', 'Scout');
     port = await getFreePort();
-    adapter = createWebAdapter({ port, authToken: null, userId: 'default' });
+    adapter = createWebAdapter({ port, authToken: TEST_TOKEN, userId: 'default' });
     setup = makeSetup();
     await adapter.setup(setup);
   });
@@ -461,7 +464,7 @@ describe('web channel conversation registry', () => {
 
   it('rebuilds conversations from the DB across a restart', async () => {
     const firstPort = await getFreePort();
-    const first = createWebAdapter({ port: firstPort, authToken: null, userId: 'default' });
+    const first = createWebAdapter({ port: firstPort, authToken: TEST_TOKEN, userId: 'default' });
     await first.setup(makeSetup());
 
     const { client } = await connected(firstPort);
@@ -470,7 +473,7 @@ describe('web channel conversation registry', () => {
     await first.teardown();
 
     const secondPort = await getFreePort();
-    const second = createWebAdapter({ port: secondPort, authToken: null, userId: 'default' });
+    const second = createWebAdapter({ port: secondPort, authToken: TEST_TOKEN, userId: 'default' });
     await second.setup(makeSetup());
 
     const reopened = await connected(secondPort);
@@ -494,9 +497,9 @@ describe('web channel adapter auth', () => {
     const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
     await adapter.setup(makeSetup());
 
-    await expect(connect(`ws://127.0.0.1:${port}`).open).rejects.toThrow();
+    await expect(connect(`ws://127.0.0.1:${port}`, []).open).rejects.toThrow();
     // The query parameter is gone, not merely deprecated.
-    await expect(connect(`ws://127.0.0.1:${port}/?token=secret`).open).rejects.toThrow();
+    await expect(connect(`ws://127.0.0.1:${port}/?token=secret`, []).open).rejects.toThrow();
     // Naming the plain subprotocol proves nothing without the credential.
     await expect(connect(`ws://127.0.0.1:${port}`, ['nanoclaw']).open).rejects.toThrow();
 
@@ -507,6 +510,37 @@ describe('web channel adapter auth', () => {
     // server selects the plain one, or the token lands in a response header.
     expect(client.socket.protocol).toBe('nanoclaw');
     client.socket.close();
+
+    await adapter.teardown();
+  });
+
+  it('refuses an upgrade from a disallowed origin even with the right token', async () => {
+    const port = await getFreePort();
+    const adapter = createWebAdapter({ port, authToken: TEST_TOKEN, userId: 'default' });
+    await adapter.setup(makeSetup());
+
+    // A page the operator happens to visit can dial a loopback WebSocket — the
+    // handshake is exempt from the same-origin policy — but it cannot forge
+    // `Origin`, and it is the browser that stamps it.
+    const hostile = new WebSocket(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue(TEST_TOKEN)}`], {
+      origin: 'https://evil.example',
+    });
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        hostile.once('open', () => resolve());
+        hostile.once('error', reject);
+      }),
+    ).rejects.toThrow();
+
+    // A UI in development is on loopback, which the default policy allows.
+    const dev = new WebSocket(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue(TEST_TOKEN)}`], {
+      origin: 'http://localhost:5173',
+    });
+    await new Promise<void>((resolve, reject) => {
+      dev.once('open', () => resolve());
+      dev.once('error', reject);
+    });
+    dev.close();
 
     await adapter.teardown();
   });
@@ -549,8 +583,8 @@ describe('web channel adapter auth', () => {
     const frame = (await client.next()) as { files: Array<{ url: string }> };
     const url = frame.files[0].url;
 
-    expect((await httpGet(port, url)).status).toBe(401);
-    expect((await httpGet(port, `${url}?token=secret`)).status).toBe(401);
+    expect((await httpGet(port, url, 'GET', {})).status).toBe(401);
+    expect((await httpGet(port, `${url}?token=secret`, 'GET', {})).status).toBe(401);
     // A browser cannot set a header on an <img src>, so it fetches the bytes in
     // script and makes a blob URL of them — which is this request.
     const ok = await httpGet(port, url, 'GET', { Authorization: 'Bearer secret' });
@@ -563,12 +597,39 @@ describe('web channel adapter auth', () => {
   });
 });
 
+describe('web channel auth token resolution', () => {
+  const dir = path.join(os.tmpdir(), 'nanoclaw-test-web-token');
+  const tokenPath = path.join(dir, 'web-auth-token');
+
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('prefers what the operator configured and writes nothing', () => {
+    expect(resolveAuthToken('configured', tokenPath)).toBe('configured');
+    expect(fs.existsSync(tokenPath)).toBe(false);
+  });
+
+  it('mints a token when none is configured, 0600, and reuses it after', () => {
+    const minted = resolveAuthToken(null, tokenPath);
+    expect(minted.length).toBeGreaterThanOrEqual(32);
+    expect(fs.statSync(tokenPath).mode & 0o777).toBe(0o600);
+    // Stable across restarts, or every restart would lock the client out.
+    expect(resolveAuthToken(null, tokenPath)).toBe(minted);
+  });
+
+  it('re-mints when the stored file is empty rather than opening the port', () => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tokenPath, '   \n');
+    const minted = resolveAuthToken(null, tokenPath);
+    expect(minted.trim().length).toBeGreaterThanOrEqual(32);
+  });
+});
+
 /** POST raw bytes to the upload endpoint, as a browser's fetch would. */
 async function httpPost(
   port: number,
   urlPath: string,
   body: Buffer,
-  extraHeaders: http.OutgoingHttpHeaders = {},
+  extraHeaders: http.OutgoingHttpHeaders = { Authorization: `Bearer ${TEST_TOKEN}` },
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -609,7 +670,7 @@ describe('web channel client uploads', () => {
     runMigrations(initTestDb());
     seedAgent('ag-nano', 'Nano');
     port = await getFreePort();
-    adapter = createWebAdapter({ port, authToken: null, userId: 'default' });
+    adapter = createWebAdapter({ port, authToken: TEST_TOKEN, userId: 'default' });
     setup = makeSetup();
     await adapter.setup(setup);
   });
@@ -778,8 +839,8 @@ describe('web channel upload auth', () => {
     const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
     await adapter.setup(makeSetup());
 
-    expect((await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'))).status).toBe(401);
-    expect((await httpPost(port, '/api/uploads?filename=a.txt&token=secret', Buffer.from('x'))).status).toBe(401);
+    expect((await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'), {})).status).toBe(401);
+    expect((await httpPost(port, '/api/uploads?filename=a.txt&token=secret', Buffer.from('x'), {})).status).toBe(401);
     const ok = await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'), {
       Authorization: 'Bearer secret',
     });

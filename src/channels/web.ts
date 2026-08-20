@@ -68,9 +68,15 @@
  * `/api` route, and on the upgrade as a `bearer.<base64url token>` entry in
  * `Sec-WebSocket-Protocol` (a browser cannot set headers on a WebSocket
  * handshake, but it can name subprotocols). Never on the query string: a URL
- * leaks through history, `Referer`, and access logs, and this token is the
- * whole access control. Unset means no auth — acceptable only because the
- * listener is bound to 127.0.0.1.
+ * leaks through history, `Referer`, and access logs.
+ *
+ * There is no unauthenticated mode. The loopback bind is not a boundary against
+ * a browser: a WebSocket handshake is exempt from the same-origin policy, so any
+ * page the operator visits can dial 127.0.0.1 and, on an open port, read every
+ * conversation and speak as them. An unset WEB_AUTH_TOKEN mints a persisted one
+ * (`resolveAuthToken`) rather than opening the port. The upgrade additionally
+ * refuses a browser origin outside the CORS allowlist, so a leaked token is not
+ * on its own enough for a hostile page.
  *
  * CORS: the socket needs none (a handshake is exempt from the same-origin
  * policy), but the `/api` routes do — a UI served from a dev server cannot
@@ -78,9 +84,10 @@
  * Loopback origins are allowed on any port by default; WEB_ALLOWED_ORIGINS
  * widens or pins that. See `web-cors.ts` for why this is not access control.
  */
-import { randomUUID, timingSafeEqual } from 'crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import http from 'http';
+import path from 'path';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
@@ -92,11 +99,12 @@ import {
   getMessagingGroupsByChannel,
   updateMessagingGroup,
 } from '../db/messaging-groups.js';
+import { DATA_DIR } from '../config.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
-import { corsHeaders, handlePreflight, parseAllowedOrigins } from './web-cors.js';
+import { corsHeaders, handlePreflight, parseAllowedOrigins, resolveAllowedOrigin } from './web-cors.js';
 import { FILES_ROUTE, contentTypeFor, resolveStoredFile, storeOutboundFiles, type WebFileRef } from './web-files.js';
 import {
   MAX_UPLOAD_BYTES,
@@ -165,7 +173,14 @@ interface Conversation {
 
 interface WebAdapterOptions {
   port: number;
-  authToken: string | null;
+  /**
+   * Required. There is no unauthenticated mode: the bind to 127.0.0.1 does not
+   * keep a browser out — a WebSocket handshake is exempt from the same-origin
+   * policy, so any page the operator visits can dial a loopback port. Without a
+   * token that page could read every conversation and speak as the operator.
+   * `resolveAuthToken` mints and persists one when the operator set none.
+   */
+  authToken: string;
   /**
    * Handle half of the operator's user id (`web:<userId>`). Every conversation
    * carries the SAME sender — whoever can reach the loopback port is the one
@@ -237,7 +252,6 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * how the token is generated.
    */
   function tokenMatches(presented: string): boolean {
-    if (!opts.authToken) return false;
     const a = Buffer.from(presented, 'utf8');
     const b = Buffer.from(opts.authToken, 'utf8');
     return a.length === b.length && timingSafeEqual(a, b);
@@ -251,8 +265,24 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
   }
 
   function authorized(req: http.IncomingMessage): boolean {
-    if (!opts.authToken) return true;
     return bearerHeader(req);
+  }
+
+  /**
+   * Defense in depth on the upgrade, and the reason a leaked token is not
+   * immediately game over. A WebSocket handshake is exempt from the same-origin
+   * policy, so any page the operator visits can dial this port — but a browser
+   * always stamps `Origin` on the handshake, and cannot forge it. An origin
+   * that is present and not allowed is a page that has no business here.
+   *
+   * Absent `Origin` means a non-browser client (curl, a native app), which the
+   * token alone governs. That is not a hole a page can climb through: it cannot
+   * suppress the header.
+   */
+  function originAllowedForUpgrade(req: http.IncomingMessage): boolean {
+    const origin = req.headers.origin;
+    if (typeof origin !== 'string' || origin === '') return true;
+    return resolveAllowedOrigin(origin, allowedOrigins) !== null;
   }
 
   /**
@@ -270,7 +300,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * Non-browser clients skip all of it and send the header.
    */
   function authorizedUpgrade(req: http.IncomingMessage): boolean {
-    if (!opts.authToken) return true;
+    if (!originAllowedForUpgrade(req)) return false;
     if (bearerHeader(req)) return true;
     return offeredProtocols(req).some(
       (p) =>
@@ -815,6 +845,39 @@ function extractText(content: unknown): string {
   return '';
 }
 
+/** Where a generated token is kept when the operator set none. */
+const TOKEN_PATH = path.join(DATA_DIR, 'web-auth-token');
+
+/**
+ * The channel's auth token, in order of preference: what the operator
+ * configured, then a previously generated one, then a fresh one.
+ *
+ * Generating is what lets the no-auth mode go away without making the channel
+ * harder to turn on. The alternative — refuse to start without WEB_AUTH_TOKEN —
+ * fails an install that was working, and the failure mode people reach for is
+ * whatever makes the error stop. A file the operator can `cat` costs them one
+ * command and leaves nothing open in the meantime.
+ *
+ * Written 0600, and deliberately not into `.env`: this process should not
+ * rewrite the operator's config file behind their back. The value is never
+ * logged — a secret in a log file is the leak this whole change is about.
+ */
+export function resolveAuthToken(configured: string | null, tokenPath: string = TOKEN_PATH): string {
+  if (configured) return configured;
+  try {
+    const existing = fs.readFileSync(tokenPath, 'utf-8').trim();
+    if (existing) return existing;
+  } catch {
+    /* not generated yet — fall through and mint one */
+  }
+  const minted = randomBytes(32).toString('base64url');
+  fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+  fs.writeFileSync(tokenPath, minted + '\n', { mode: 0o600 });
+  fs.chmodSync(tokenPath, 0o600); // an existing file keeps its old mode otherwise
+  log.warn('Web channel: no WEB_AUTH_TOKEN set — generated one', { path: tokenPath });
+  return minted;
+}
+
 registerChannelAdapter(CHANNEL, {
   factory: () => {
     const env = readEnvFile([
@@ -829,7 +892,7 @@ registerChannelAdapter(CHANNEL, {
 
     const portStr = process.env.WEB_CHANNEL_PORT || env.WEB_CHANNEL_PORT || '8767';
     const port = parseInt(portStr, 10);
-    const authToken = process.env.WEB_AUTH_TOKEN || env.WEB_AUTH_TOKEN || null;
+    const authToken = resolveAuthToken(process.env.WEB_AUTH_TOKEN || env.WEB_AUTH_TOKEN || null);
     const userId = process.env.WEB_USER_ID || env.WEB_USER_ID || 'default';
     const allowedOrigins = parseAllowedOrigins(process.env.WEB_ALLOWED_ORIGINS || env.WEB_ALLOWED_ORIGINS);
 
