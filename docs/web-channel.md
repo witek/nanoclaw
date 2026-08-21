@@ -6,7 +6,13 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **8**.
+Adapter source: `src/channels/web.ts`. Protocol version: **9**.
+
+> **New in protocol 9 — the client can drive the host directly.**
+> A `control` frame runs any `ncl` command over the same socket, and `hello`
+> now carries a `capabilities` list of what those commands are. Nothing else
+> changed: every protocol-8 frame behaves exactly as it did, so a client that
+> ignores both additions keeps working. See [Control frames](#control-frames).
 
 > **Breaking change in protocol 8 — the token moved out of the URL.**
 > `?token=<WEB_AUTH_TOKEN>` is no longer accepted anywhere: not on the upgrade,
@@ -104,7 +110,7 @@ Three plain-HTTP routes exist alongside the socket. One is a pre-flight check,
 useful for a health badge:
 
 ```
-GET /api/health → { "ok": true, "protocol": 8, "clients": 1, "conversations": 4 }
+GET /api/health → { "ok": true, "protocol": 9, "clients": 1, "conversations": 4 }
 ```
 
 The other two carry attachments — see [Files](#files) and
@@ -152,11 +158,12 @@ All frames are JSON text. Every frame that concerns a conversation carries
 
 | Frame | Payload | When |
 |---|---|---|
-| `hello` | `protocol`, `agents`, `conversations` | Immediately on connect, and in reply to `list` |
+| `hello` | `protocol`, `agents`, `conversations`, `capabilities` | Immediately on connect, and in reply to `list` |
 | `conversation` | `conversation` | A conversation was created or retitled |
 | `ack` | `id`, `conversationId`, `timestamp` | Your message was accepted for routing |
 | `message` | `id`, `conversationId`, `role`, `text`, `timestamp`, `files?` | A turn in the conversation — `role` is `"user"` or `"agent"` |
 | `history` | `conversationId`, `turns`, `hasMore` | A page of transcript, oldest-first, in reply to `history`. Turns may carry `files` |
+| `control-result` | `id`, `ok`, `data`+`human?` or `error` | The result of one `control` frame — sent only to the socket that asked |
 | `typing` | `conversationId`, `active`, `status?` | The agent is working |
 | `error` | `error`, `conversationId?` | A frame was rejected |
 
@@ -169,6 +176,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `rename` | `conversationId`, `title` | Persists to the messaging group |
 | `history` | `conversationId`, `beforeSeq?`, `limit?` | A page of transcript ending before `beforeSeq`. Omit `beforeSeq` for the most recent page. `limit` defaults to 100, capped at 500 |
 | `list` | — | Re-sends a `hello` frame |
+| `control` | `id`, `command`, `args?` | Runs an `ncl` command on the host — see [Control frames](#control-frames) |
 
 ### Shapes
 
@@ -176,7 +184,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 // hello
 {
   "type": "hello",
-  "protocol": 7,
+  "protocol": 9,
   "agents": [ { "id": "ag-1786727838061-xmi3e4", "name": "Nano" } ],
   "conversations": [
     {
@@ -186,6 +194,10 @@ All frames are JSON text. Every frame that concerns a conversation carries
       "agentName": "Nano",
       "createdAt": "2026-08-19T11:39:12.093Z"
     }
+  ],
+  "capabilities": [
+    { "name": "groups-list", "description": "List agent groups.", "resource": "groups", "access": "open" },
+    { "name": "groups-restart", "description": "Restart an agent group's containers.", "resource": "groups", "access": "approval" }
   ]
 }
 ```
@@ -341,6 +353,98 @@ Notes for the client:
   files than you attached. Compare the returned `files` against what you staged
   if you want to warn the user.
 
+## Control frames
+
+Chat is not the only thing this socket carries. A `control` frame runs an `ncl`
+command — the same admin CLI an operator runs in a shell — directly on the host:
+
+```jsonc
+// client → server
+{ "type": "control", "id": "r-17", "command": "groups-restart", "args": { "id": "ag-1786727838061-xmi3e4" } }
+
+// server → client
+{ "type": "control-result", "id": "r-17", "ok": true, "data": { "restarted": 1, "rebuilt": false } }
+```
+
+The point is what it removes. Without it, a UI offering "restart this agent"
+had to *ask the agent in chat* to do it: an LLM round trip, into a container,
+raising an approval card that the same operator then approved — to run a
+command that operator was already entitled to run. The adapter lives inside the
+host process, so a control frame reaches the dispatcher with no agent, no
+approval and no `data/ncl.sock` hop.
+
+**What you can call is whatever `ncl` can call.** `command` and `args` are the
+CLI's own request shape, so the whole registry is reachable — `groups`,
+`wirings`, `users`, `roles`, `members`, `tasks`, `sessions`, `destinations` —
+and the surface cannot drift from what `ncl` supports. `command` takes either
+the registry name (`groups-restart`) or the words you would type
+(`"groups restart"`, or `"groups get ag-123"` with the target trailing);
+whitespace is joined with dashes and a trailing id is split off exactly as the
+CLI does it. `args` is the flag object, keys unprefixed and underscored
+(`{ "agent_group_id": "ag-1" }` for `--agent-group-id ag-1`).
+
+**`hello.capabilities` is the menu.** Each entry is `{ name, description,
+resource?, access }` for one invokable command — enough to build a UI that
+offers only actions this host actually has, rather than discovering that by
+firing one and reading the error. `access: "approval"` marks a command that
+gates *agent* callers behind an approval card; a control caller runs it
+directly (the operator is the approver), but it is a reasonable signal for
+"confirm before firing this one".
+
+Notes for the client:
+
+- **`id` is yours and you want it.** The chat frames need no correlation key
+  because the socket is a stream; control frames are request/response over a
+  multiplexed connection, and results are *not* ordered — `groups-restart
+  --rebuild` can take minutes while a `groups-list` sent after it returns at
+  once. Omitting `id` gets you a generated one echoed back, which is readable
+  but not correlatable.
+- **Results are unicast.** Unlike `message`, `typing` and `conversation`, which
+  broadcast to every socket by design, a `control-result` goes only to the
+  socket that sent the request. Two tabs do not see each other's admin actions.
+- **A failure is a result, not a dropped frame.** Unknown command, bad args, a
+  handler that throws — all come back as `{ ok: false, error: { code, message } }`
+  with `code` one of `unknown-command`, `invalid-args`, `forbidden`,
+  `handler-error`. A pending request never hangs. The two exceptions are
+  malformed frames (no `command`, or `args` that is not an object), which get a
+  plain `error` frame because there is nothing to correlate to.
+- **`human` is a rendering, `data` is the contract.** When present, `human` is
+  the same string `ncl` prints for that command, so a generic result view needs
+  no client-side formatter. Not every command sets it; fall back to `data`.
+- **`--help` works.** `{ "command": "groups-delete", "args": { "help": true } }`
+  returns the command's help text without executing it — including on commands
+  that would otherwise gate. It is the cheapest way to discover a command's
+  flags at runtime.
+- **There is no progress reporting.** A long command sends one terminal
+  `control-result` and nothing before it. Drive a spinner off your own pending
+  map; if the socket drops mid-command the command still completes host-side,
+  but you will never see its result — re-read state (`groups-get`) rather than
+  retrying a write.
+
+### What holds this up, and what it assumes
+
+Control frames execute with **host authority** — the same authority as the
+shell that started NanoClaw. That is not a new privilege boundary, it is the
+existing one made visible: web auth authenticates the channel, not a person
+(every message is sent as the fixed `web:default`, which holds a global owner
+role), so anyone holding `WEB_AUTH_TOKEN` could already read every conversation
+and speak as the operator.
+
+What does change is blast radius: from "read and impersonate" to "restart
+containers, grant roles, delete groups". **The deployment assumption this
+channel was built on — one trusted operator, on loopback, holding the token —
+is now load-bearing.** Do not expose this port beyond loopback, and treat
+`data/web-auth-token` as a credential of the same weight as shell access.
+
+Two consequences worth designing around:
+
+- **A scoped admin is not scoped here.** Per-user authority would need the
+  request to carry a user id; it carries a token that maps to the owner. Until
+  web auth grows per-user tokens, every control caller is the owner.
+- **Nothing prompts before a destructive command.** `roles-grant`,
+  `groups-delete` and anything with `--rebuild` execute on arrival. If your UI
+  exposes them, put the confirmation in the UI — the host will not.
+
 ## The flow
 
 ```
@@ -427,6 +531,18 @@ the failure belongs to a conversation. The exact strings:
 | `text or files required` | `message` with neither text nor resolvable `uploadIds` |
 | `title required` | `rename` with empty/whitespace title |
 | `delivery to agent failed` | The router threw; the message was not routed |
+| `control frame requires a command` | `control` with no `command` string |
+| `control args must be an object` | `control` whose `args` is an array or a scalar |
+
+A `control` frame that parses but fails is answered with a `control-result`
+carrying `ok: false` and an `error` object, not with an `error` frame:
+
+| `error.code` | Cause |
+|---|---|
+| `unknown-command` | No such `ncl` command — the message suggests the closest name |
+| `invalid-args` | The command rejected its flags; the message carries the usage block |
+| `forbidden` | The guard denied the action |
+| `handler-error` | The command ran and failed (not found, constraint, exception) |
 
 The HTTP routes answer with a status code and a JSON `{ "error": ... }` body
 instead of an `error` frame:

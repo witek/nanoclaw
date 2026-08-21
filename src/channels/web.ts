@@ -25,10 +25,10 @@
  *
  * Self-registers on import.
  *
- * Wire protocol (JSON text frames, protocol version 7):
+ * Wire protocol (JSON text frames, protocol version 9):
  *
  *   server → client
- *     { type: 'hello',        protocol, agents, conversations }
+ *     { type: 'hello',        protocol, agents, conversations, capabilities }
  *     { type: 'conversation', conversation }          created or retitled
  *     { type: 'ack',          id, conversationId, timestamp }
  *     { type: 'message',      id, conversationId, role, text, timestamp, files? }
@@ -36,12 +36,21 @@
  *     { type: 'typing',       conversationId, active, status? }
  *     { type: 'error',        error, conversationId? }
  *
+ *     { type: 'control-result', id, ok, data?, human?, error? }
+ *
  *   client → server
  *     { type: 'new',     agentGroupId, title? }       mint a conversation
  *     { type: 'message', conversationId, text, uploadIds? }
  *     { type: 'rename',  conversationId, title }
  *     { type: 'history', conversationId, beforeSeq?, limit? }  read the session DBs
  *     { type: 'list' }                                re-send agents + conversations
+ *     { type: 'control', id, command, args? }         run an `ncl` command
+ *
+ * `control` frames are the whole admin CLI over this socket — the adapter runs
+ * in the host process, so it dispatches them directly instead of routing an
+ * operator request through an agent and an approval card. They are the one
+ * frame type answered only to the socket that asked. See `web-control.ts` for
+ * the caller-identity limitation that comes with it.
  *
  * Attachments ride as `files: [{ filename, size, url }]` on `message` frames
  * (and on history turns), in BOTH directions. The bytes are never in the
@@ -104,6 +113,7 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { controlCapabilities, controlResultFrame, parseControlFrame, runControl } from './web-control.js';
 import { corsHeaders, handlePreflight, parseAllowedOrigins, resolveAllowedOrigin } from './web-cors.js';
 import { FILES_ROUTE, contentTypeFor, resolveStoredFile, storeOutboundFiles, type WebFileRef } from './web-files.js';
 import {
@@ -122,8 +132,11 @@ const HISTORY_LIMIT_DEFAULT = 100;
 const HISTORY_LIMIT_MAX = 500;
 
 /** Bumped only on a breaking frame-shape change, so the client can refuse.
- *  8 dropped `?token=` auth: the credential is a header or a subprotocol now. */
-const PROTOCOL_VERSION = 8;
+ *  8 dropped `?token=` auth: the credential is a header or a subprotocol now.
+ *  9 added `control` frames and `hello.capabilities` — additive on the wire,
+ *  but a client cannot feature-detect a frame type the server would answer
+ *  with `unknown frame type`, so the version is how it knows. */
+const PROTOCOL_VERSION = 9;
 
 /**
  * The subprotocol the server selects on a successful upgrade, and the prefix of
@@ -334,6 +347,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       protocol: PROTOCOL_VERSION,
       agents: agentList(),
       conversations: [...conversations.values()],
+      // What this client may ask of the host, enumerated from the `ncl`
+      // registry. A UI must be able to render "restart" only when it will
+      // succeed; probing by attempting the action is not a substitute.
+      capabilities: controlCapabilities(),
     };
   }
 
@@ -659,6 +676,34 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     json(req, res, 200, staged);
   }
 
+  /**
+   * Run one `ncl` command for the client and answer it alone.
+   *
+   * Dispatch is async and a command can take minutes (`groups restart
+   * --rebuild`), so nothing is awaited on the frame path — the result is sent
+   * whenever it lands. Frames stay ordered on the way in; results do not, which
+   * is what the correlation id is for.
+   */
+  function handleControl(socket: WebSocket, frame: Record<string, unknown>): void {
+    const parsed = parseControlFrame(frame);
+    if ('error' in parsed) {
+      send(socket, { type: 'error', error: parsed.error });
+      return;
+    }
+    void runControl(parsed).then(
+      (res) => send(socket, controlResultFrame(res)),
+      // runControl is already total; this is the belt to its braces, so a
+      // client's pending request can never hang on a silently dropped promise.
+      (err: unknown) =>
+        send(socket, {
+          type: 'control-result',
+          id: parsed.id,
+          ok: false,
+          error: { code: 'handler-error', message: err instanceof Error ? err.message : String(err) },
+        }),
+    );
+  }
+
   function handleFrame(socket: WebSocket, raw: string): void {
     let frame: {
       type?: unknown;
@@ -669,6 +714,9 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       uploadIds?: unknown;
       conversationId?: unknown;
       agentGroupId?: unknown;
+      id?: unknown;
+      command?: unknown;
+      args?: unknown;
     };
     try {
       frame = JSON.parse(raw) as typeof frame;
@@ -692,6 +740,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       handleHistory(socket, frame.conversationId, frame.beforeSeq, frame.limit);
     } else if (frame.type === 'list') {
       send(socket, helloFrame());
+    } else if (frame.type === 'control') {
+      handleControl(socket, frame as Record<string, unknown>);
     } else {
       send(socket, { type: 'error', error: `unknown frame type: ${String(frame.type)}` });
     }

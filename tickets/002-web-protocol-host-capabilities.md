@@ -1,8 +1,50 @@
 # Web protocol: user and admin capabilities that bypass agents
 
-**Status:** proposed
+**Status:** partially implemented (2026-08-21) — transport shipped, identity did not
 **Created:** 2026-08-21
 **Area:** `src/channels/web.ts`, `src/cli/frame.ts`, `src/cli/dispatch.ts`, `src/guard/`, `docs/web-channel.md`
+
+## What shipped
+
+Protocol **9** (`src/channels/web.ts`, `src/channels/web-control.ts`,
+`src/channels/web-control.test.ts`, `docs/web-channel.md`):
+
+- `{ type: 'control', id, command, args? }` → `{ type: 'control-result', id, ok, … }`,
+  dispatched in-process, unicast to the requesting socket. Open question 1 is
+  answered: **`control`, not `admin`** — the tier is decided server-side, so the
+  frame carrying both tiers should not be named for one of them. Nothing was
+  built against `admin`, so the better name cost no churn.
+- `hello.capabilities` — the registry enumerated (open question 2: **enumerate**,
+  since coupling the UI to registry names is what stops it offering an action the
+  host does not have).
+- `--help` passthrough, total error mapping (a rejected command is a result, never
+  a dropped frame), and the docs section stating the trust assumption.
+
+No `/api/control` route: one auth surface and one ordering is worth more than
+sparing a client the multiplexing.
+
+## What did not ship, and why
+
+The work was scoped to the adapter, so §1 (the `operator` caller kind) is
+untouched: control frames dispatch as `{ caller: 'host' }`. Everything §1 buys
+is therefore still owed —
+
+- **Scoped admins are not scoped.** Every control caller is the owner.
+- **No attribution.** Actions log as the host, not as a user id.
+- **`capabilities` is unfiltered.** It lists what the registry has, not what this
+  caller may run — honest today (the caller is the owner) and wrong the moment
+  identity exists.
+
+This is defensible only under the deployment assumption the docs now state
+explicitly: one trusted operator, on loopback, holding the token. It is the
+first thing to fix if web auth grows per-user tokens or leaves loopback — at
+which point §1, guard conformance, and filtering `capabilities` by role land
+together, and the transport above needs no change.
+
+Open questions 3 (progress frames) and 4 (`access: 'approval'` for operator
+callers) are also still open. Today: no progress frames, one terminal result;
+and `approval` commands simply execute, as a consequence of `caller: 'host'`
+rather than as the per-action guard decision question 4 asks for.
 
 ## Problem
 
