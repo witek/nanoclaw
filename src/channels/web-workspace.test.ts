@@ -31,7 +31,12 @@ vi.mock('../config.js', async () => {
   const nodePath = await import('path');
   const nodeOs = await import('os');
   const root = nodePath.join(nodeOs.tmpdir(), 'nanoclaw-test-web-workspace');
-  return { ...actual, DATA_DIR: nodePath.join(root, 'data'), GROUPS_DIR: nodePath.join(root, 'groups') };
+  return {
+    ...actual,
+    DATA_DIR: nodePath.join(root, 'data'),
+    GROUPS_DIR: nodePath.join(root, 'groups'),
+    SHARED_SKILLS_DIR: nodePath.join(root, 'container', 'skills'),
+  };
 });
 
 const TEST_TOKEN = 'secret';
@@ -108,6 +113,32 @@ function seedAgent(id: string, name: string, folder: string): void {
 }
 
 const q = (group: string, p: string): string => `?group=${encodeURIComponent(group)}&path=${encodeURIComponent(p)}`;
+const qs = (group: string, p: string): string => `${q(group, p)}&scope=skills`;
+
+const TEST_SHARED_SKILLS = path.join(TEST_ROOT, 'container', 'skills');
+
+/** A shared skill on the host, as `container/skills/<name>` holds it. */
+function seedSharedSkill(name: string, frontmatter: string, body = '# body\n'): void {
+  const dir = path.join(TEST_SHARED_SKILLS, name);
+  fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\n${frontmatter}---\n\n${body}`);
+  fs.writeFileSync(path.join(dir, 'scripts', 'run.sh'), '#!/bin/sh\necho hi\n');
+}
+
+/**
+ * The per-group skill store as `syncSkillSymlinks` leaves it: symlinks into
+ * the container's /app/skills for shared skills, real dirs for stamped ones.
+ */
+function seedSkillStore(agentGroupId: string, shared: string[], stamped: string[] = []): string {
+  const store = path.join(TEST_ROOT, 'data', 'v2-sessions', agentGroupId, '.claude-shared', 'skills');
+  fs.mkdirSync(store, { recursive: true });
+  for (const name of shared) fs.symlinkSync(`/app/skills/${name}`, path.join(store, name));
+  for (const name of stamped) {
+    fs.mkdirSync(path.join(store, name), { recursive: true });
+    fs.writeFileSync(path.join(store, name, 'SKILL.md'), `---\nname: ${name}\ndescription: stamped one\n---\n`);
+  }
+  return store;
+}
 
 describe('web channel workspace routes', () => {
   let adapter: ChannelAdapter;
@@ -412,6 +443,93 @@ describe('web channel workspace routes', () => {
         ).status,
       ).toBe(403);
       expect(fs.existsSync(path.join(groupDir, 'CLAUDE.md'))).toBe(true);
+    });
+  });
+
+  describe('the skills scope', () => {
+    beforeEach(() => {
+      seedSharedSkill('welcome', 'description: Greet a new operator.\n');
+      seedSharedSkill('agent-browser', 'description: Drive a real browser.\n');
+      seedSkillStore('ag-nano', ['welcome', 'agent-browser'], ['house-style']);
+    });
+
+    it('lists the skills the container gets, with source and description', async () => {
+      const res = await request(port, 'GET', `/api/workspace/list${qs('ag-nano', '')}`);
+      expect(res.status).toBe(200);
+      const body = jsonOf(res) as { scope: string; entries: Array<Record<string, unknown>> };
+      expect(body.scope).toBe('skills');
+      expect(body.entries.map((e) => e.name)).toEqual(['agent-browser', 'house-style', 'welcome']);
+      expect(body.entries.find((e) => e.name === 'welcome')).toMatchObject({
+        type: 'dir',
+        path: 'welcome',
+        source: 'shared',
+        writable: false,
+        description: 'Greet a new operator.',
+      });
+      expect(body.entries.find((e) => e.name === 'house-style')).toMatchObject({
+        source: 'group',
+        description: 'stamped one',
+      });
+    });
+
+    it('lists inside a skill and reads a file out of it', async () => {
+      const listing = await request(port, 'GET', `/api/workspace/list${qs('ag-nano', 'welcome')}`);
+      expect(listing.status).toBe(200);
+      const entries = (jsonOf(listing) as { entries: Array<Record<string, unknown>> }).entries;
+      expect(entries.map((e) => e.path)).toEqual(['welcome/scripts', 'welcome/SKILL.md']);
+      expect(entries.every((e) => e.writable === false)).toBe(true);
+
+      const nested = await request(port, 'GET', `/api/workspace/list${qs('ag-nano', 'welcome/scripts')}`);
+      expect((jsonOf(nested) as { entries: Array<Record<string, unknown>> }).entries.map((e) => e.name)).toEqual([
+        'run.sh',
+      ]);
+
+      const file = await request(port, 'GET', `/api/workspace/file${qs('ag-nano', 'welcome/SKILL.md')}`);
+      expect(file.status).toBe(200);
+      expect(file.body.toString('utf8')).toContain('description: Greet a new operator.');
+      expect(typeof file.headers.etag).toBe('string');
+    });
+
+    it('lists nothing for a group that has never spawned', async () => {
+      seedAgent('ag-fresh', 'Fresh', 'fresh');
+      const res = await request(port, 'GET', `/api/workspace/list${qs('ag-fresh', '')}`);
+      expect(res.status).toBe(200);
+      expect((jsonOf(res) as { entries: unknown[] }).entries).toEqual([]);
+    });
+
+    it('omits a store entry whose files are not on the host', async () => {
+      const store = seedSkillStore('ag-nano', []);
+      fs.symlinkSync('/app/skills/deleted-upstream', path.join(store, 'deleted-upstream'));
+      fs.symlinkSync('/etc', path.join(store, 'elsewhere'));
+      const res = await request(port, 'GET', `/api/workspace/list${qs('ag-nano', '')}`);
+      const names = (jsonOf(res) as { entries: Array<Record<string, unknown>> }).entries.map((e) => e.name);
+      expect(names).not.toContain('deleted-upstream');
+      expect(names).not.toContain('elsewhere');
+    });
+
+    it('refuses to escape a skill, and 404s an unknown one', async () => {
+      expect((await request(port, 'GET', `/api/workspace/list${qs('ag-nano', 'welcome/../../etc')}`)).status).toBe(400);
+      expect((await request(port, 'GET', `/api/workspace/file${qs('ag-nano', 'nope/SKILL.md')}`)).status).toBe(404);
+      expect((await request(port, 'GET', `/api/workspace/list${qs('ag-missing', '')}`)).status).toBe(404);
+    });
+
+    it('is read-only: a write or a delete is refused before it touches disk', async () => {
+      const put = await request(port, 'PUT', `/api/workspace/file${qs('ag-nano', 'welcome/SKILL.md')}`, {
+        headers: { 'If-Match': '*' },
+        body: 'overwritten\n',
+      });
+      expect(put.status).toBe(403);
+      const del = await request(port, 'DELETE', `/api/workspace/file${qs('ag-nano', 'welcome/SKILL.md')}`, {
+        headers: { 'If-Match': '*' },
+      });
+      expect(del.status).toBe(403);
+      expect(fs.readFileSync(path.join(TEST_SHARED_SKILLS, 'welcome', 'SKILL.md'), 'utf8')).toContain('Greet a new');
+    });
+
+    it('400s an unknown scope rather than falling back to the workspace', async () => {
+      const res = await request(port, 'GET', `/api/workspace/list${q('ag-nano', '')}&scope=bogus`);
+      expect(res.status).toBe(400);
+      expect(String(jsonOf(res).error)).toContain('scope');
     });
   });
 

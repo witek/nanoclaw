@@ -6,8 +6,15 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **10**.
+Adapter source: `src/channels/web.ts`. Protocol version: **11**.
 
+> **New in protocol 11 — the agent's skills.**
+> The workspace routes take a `scope` parameter. `scope=skills` reads the
+> skills the group's container actually gets — the list, the files inside each
+> one, `SKILL.md` and all — read-only. Omitting `scope` means `scope=workspace`
+> and behaves exactly as protocol 10 did, so nothing needs changing to keep
+> working. See [Skill files](#skill-files).
+>
 > **New in protocol 10 — the agent's files.**
 > `/api/workspace` lists, reads, writes and deletes files in an agent group's
 > own directory: `instructions.prepend.md`, `memory/`, and whatever else the
@@ -538,8 +545,8 @@ behavior actually lives —
 does that. They are ordinary HTTP with the usual bearer header:
 
 ```
-GET    /api/workspace/list?group=<agentGroupId>&path=<relative>
-GET    /api/workspace/file?group=<agentGroupId>&path=<relative>
+GET    /api/workspace/list?group=<agentGroupId>&path=<relative>[&scope=…]
+GET    /api/workspace/file?group=<agentGroupId>&path=<relative>[&scope=…]
 PUT    /api/workspace/file?group=<agentGroupId>&path=<relative>
 DELETE /api/workspace/file?group=<agentGroupId>&path=<relative>
 ```
@@ -548,6 +555,11 @@ DELETE /api/workspace/file?group=<agentGroupId>&path=<relative>
 `agentGroupId` is the one its own agent uses). `path` is relative to the
 workspace root, `/`-separated; empty means the root, a leading `/` is accepted
 and ignored, and `..` is refused outright.
+
+`scope` picks the plane. `workspace` (the default, and what you get by omitting
+it) is the group directory described above; `skills` is the read-only view of
+the group's skills — see [Skill files](#skill-files). Any other value is a
+`400`, never a silent fall back to the workspace.
 
 ### Listing
 
@@ -570,8 +582,8 @@ tree wants to render. It is deliberately not recursive: a workspace can hold a
 `node_modules/` with tens of thousands of files, and a lazily expanded tree
 never pays for what nobody opened.
 
-`type` is `file`, `dir`, `symlink` or `other`. **A symlink is reported, never
-followed** — every group has a `.claude-shared.md` pointing at a path that only
+The listing also echoes `"scope"`. `type` is `file`, `dir`, `symlink` or
+`other`. **A symlink is reported, never followed** — every group has a `.claude-shared.md` pointing at a path that only
 exists inside the container — so reading or writing one is refused with `400`.
 
 ### Reading
@@ -683,6 +695,65 @@ memory. That is a real step up in blast radius from reading conversations —
 rewriting `instructions.prepend.md` is rewriting the agent — and it rests on
 the same assumption: one trusted operator, on loopback.
 
+## Skill files
+
+A skill is a folder of Markdown and scripts that teaches the agent one job.
+Which skills a group has is **not** answerable from its container config —
+`ncl groups config get` reports `"skills": "all"` for nearly every group, and
+"all" is not a list. So the skills plane reads the thing the container is
+actually given: the per-group skill store the host rebuilds at every spawn.
+
+```
+GET /api/workspace/list?group=<agentGroupId>&path=<relative>&scope=skills
+GET /api/workspace/file?group=<agentGroupId>&path=<relative>&scope=skills
+```
+
+`path` here starts with a **skill name**, not a directory: `""` is the index of
+skills, `welcome` is that skill's folder, `welcome/SKILL.md` is a file in it.
+
+```jsonc
+// GET /api/workspace/list?group=ag-…&path=&scope=skills
+{
+  "ok": true,
+  "group": "ag-1786727838061-xmi3e4",
+  "folder": "nano",
+  "scope": "skills",
+  "path": "",
+  "entries": [
+    {
+      "name": "welcome", "path": "welcome", "type": "dir",
+      "modified": "2026-08-14T17:17:02.000Z",
+      "writable": false, "reason": "skills are read-only here: …",
+      "source": "shared",
+      "description": "Greet a new operator and explain what this agent can do."
+    }
+  ]
+}
+```
+
+Two fields exist only on this index:
+
+- **`source`** — `shared` for a skill from `container/skills/`, installed for
+  every group that selects it; `group` for one stamped into this group alone
+  from an agent template.
+- **`description`** — the `description:` from the skill's `SKILL.md`
+  frontmatter, so a list can be labelled without fetching every file. Absent
+  when the skill has no `SKILL.md` or no description in it.
+
+Below the index it is an ordinary listing: `list` walks a skill's folders one
+level at a time, `file` returns bytes with an `ETag`, and the same `400`/`404`
+rules apply. A path naming a skill the group does not have is a `404`; a group
+that has never spawned a container has no store yet and lists as empty rather
+than failing.
+
+**The whole plane is read-only.** `PUT` and `DELETE` with `scope=skills` are
+`403`, and every entry comes back `writable: false`. That is not a policy
+choice layered on top — it is what the container sees too: shared skills are a
+read-only mount owned by `container/skills/`, and template-stamped ones are
+re-stamped from their template. A write here would be discarded by the next
+spawn. To change what a group's agent knows, edit `instructions.prepend.md` and
+`memory/` in the workspace scope, or change the skill in the NanoClaw checkout.
+
 ## Errors
 
 `error` frames carry a human-readable `error` string, and `conversationId` when
@@ -773,6 +844,10 @@ curl -s -H "$AUTH" "$BASE/list?group=<agentGroupId>&path="
 curl -si -H "$AUTH" "$BASE/file?group=<agentGroupId>&path=instructions.prepend.md"   # note the ETag
 curl -s -X PUT -H "$AUTH" -H 'If-Match: "<etag>"' --data-binary @instructions.md \
   "$BASE/file?group=<agentGroupId>&path=instructions.prepend.md"
+
+# the agent's skills: which ones it has, then one of their files
+curl -s -H "$AUTH" "$BASE/list?group=<agentGroupId>&path=&scope=skills"
+curl -s -H "$AUTH" "$BASE/file?group=<agentGroupId>&path=welcome/SKILL.md&scope=skills"
 ```
 
 For a full round trip, connect with any WebSocket client, wait for `hello`,

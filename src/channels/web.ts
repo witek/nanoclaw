@@ -25,7 +25,7 @@
  *
  * Self-registers on import.
  *
- * Wire protocol (JSON text frames, protocol version 9):
+ * Wire protocol (JSON text frames, protocol version 11):
  *
  *   server → client
  *     { type: 'hello',        protocol, agents, conversations, capabilities }
@@ -79,7 +79,9 @@
  * whatever else the agent keeps there — so the owner can read and edit the
  * files that decide how their agent behaves without a shell on the host. What
  * is writable there mirrors the container's own read-only mounts; see
- * `web-workspace.ts`.
+ * `web-workspace.ts`. The same routes with `?scope=skills` read the skills
+ * the group's container actually gets, files and all — read-only, and rooted
+ * in the per-group skill store rather than the group directory.
  *
  * Auth: WEB_AUTH_TOKEN, presented as `Authorization: Bearer <token>` on every
  * `/api` route, and on the upgrade as a `bearer.<base64url token>` entry in
@@ -137,10 +139,14 @@ import {
   MAX_WORKSPACE_WRITE_BYTES,
   WORKSPACE_ROUTE,
   deleteWorkspaceFile,
+  listSkills,
   listWorkspace,
+  parseWorkspaceScope,
+  readSkillFile,
   readWorkspaceFile,
   writeWorkspaceFile,
 } from './web-workspace.js';
+import type { WorkspaceScope } from './web-workspace.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
 
 /** Default page size for a `history` request, and the cap on an asked-for one. */
@@ -154,8 +160,11 @@ const HISTORY_LIMIT_MAX = 500;
  *  with `unknown frame type`, so the version is how it knows.
  * 10 added the `/api/workspace` routes. Additive again, and this time a client
  *  COULD probe (a missing route 404s), but one version to read beats a probe
- *  per feature. */
-const PROTOCOL_VERSION = 10;
+ *  per feature.
+ * 11 added `?scope=skills` to those routes — the read-only view of the skills
+ *  the group's container gets. Additive; an old client sends no `scope` and
+ *  keeps the workspace plane it had. */
+const PROTOCOL_VERSION = 11;
 
 /**
  * The subprotocol the server selects on a successful upgrade, and the prefix of
@@ -717,14 +726,19 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     const group = url.searchParams.get('group') ?? '';
     const target = url.searchParams.get('path') ?? '';
     const method = req.method ?? 'GET';
+    const scope = parseWorkspaceScope(url.searchParams.get('scope'));
 
     if (!group) {
       json(req, res, 400, { error: 'group query parameter required' });
       return;
     }
+    if (scope === null) {
+      json(req, res, 400, { error: 'unknown scope: expected workspace or skills' });
+      return;
+    }
 
     if (route === '/list' && (method === 'GET' || method === 'HEAD')) {
-      const result = listWorkspace(group, target);
+      const result = scope === 'skills' ? listSkills(group, target) : listWorkspace(group, target);
       if (!result.ok) {
         json(req, res, result.status, { error: result.error });
         return;
@@ -739,7 +753,15 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
 
     if (method === 'GET' || method === 'HEAD') {
-      serveWorkspaceFile(req, res, group, target);
+      serveWorkspaceFile(req, res, group, target, scope);
+      return;
+    }
+
+    // The skills plane is a read plane. Refusing the method here rather than
+    // per-path keeps the "what may I write" answer in one place: everything a
+    // spawn re-links or re-stamps is not the operator's file to edit.
+    if (scope !== 'workspace' && (method === 'PUT' || method === 'DELETE')) {
+      json(req, res, 403, { error: 'the skills scope is read-only' });
       return;
     }
 
@@ -795,8 +817,9 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     res: http.ServerResponse,
     group: string,
     target: string,
+    scope: WorkspaceScope,
   ): void {
-    const file = readWorkspaceFile(group, target);
+    const file = scope === 'skills' ? readSkillFile(group, target) : readWorkspaceFile(group, target);
     if (!file.ok) {
       json(req, res, file.status, { error: file.error });
       return;

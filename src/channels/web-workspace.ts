@@ -30,6 +30,18 @@
  * so a container reading the file concurrently sees either version, never a
  * half-written one.
  *
+ * TWO SCOPES, ONE SET OF RULES. `scope=workspace` (the default) is the group
+ * directory described above. `scope=skills` is a second, read-only plane over
+ * the same routes: the skills this group's container actually gets, rooted at
+ * the per-group skill store `data/v2-sessions/<group-id>/.claude-shared/skills`
+ * — real directories for template-stamped skills, symlinks into
+ * `/app/skills/<name>` for the shared ones, which are mapped back to
+ * `container/skills/<name>` on the host. It answers the question the config
+ * cannot: `container_configs.skills` is `"all"` for nearly every group, and
+ * "all" is not a list. The plane is read-only in both directions of the mount
+ * (shared skills are a read-only mount for the container too), so a write is
+ * refused rather than accepted into a file the next spawn re-links over.
+ *
  * PATHS ARE HOSTILE INPUT. `..` and NUL are rejected outright, the resolved
  * path must sit inside the group directory, and the parent is `realpath`d
  * before use so a symlinked directory cannot walk out of the workspace. The
@@ -41,12 +53,33 @@ import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { GROUPS_DIR } from '../config.js';
+import { DATA_DIR, GROUPS_DIR, SHARED_SKILLS_DIR } from '../config.js';
 import { getAgentGroup } from '../db/agent-groups.js';
 import { contentTypeFor } from './web-files.js';
 
 /** URL prefix the adapter serves the workspace routes on. */
 export const WORKSPACE_ROUTE = '/api/workspace';
+
+/**
+ * Which plane a request addresses. `workspace` is the group directory;
+ * `skills` is the read-only view of the skills the container gets.
+ */
+export type WorkspaceScope = 'workspace' | 'skills';
+
+/**
+ * Read the `scope` query parameter. Absent or empty means `workspace`, so
+ * every protocol-10 URL keeps its meaning; anything else is a typo worth a
+ * `400` rather than a silent fallback to the wrong plane.
+ */
+export function parseWorkspaceScope(raw: string | null | undefined): WorkspaceScope | null {
+  if (raw === null || raw === undefined || raw === '') return 'workspace';
+  return raw === 'workspace' || raw === 'skills' ? raw : null;
+}
+
+/** Why nothing in the skills plane is writable. */
+const SKILLS_READ_ONLY =
+  'skills are read-only here: shared skills are a read-only mount owned by container/skills, ' +
+  'and template-stamped ones are re-stamped from the template';
 
 /**
  * Ceiling on a single write. Generous for anything hand-edited (the largest
@@ -96,6 +129,19 @@ export interface WorkspaceEntry {
   /** False for the container's read-only set; `reason` says why. */
   writable: boolean;
   reason?: string;
+  /**
+   * Skills scope, top level only: where this skill came from. `shared` is
+   * `container/skills/<name>`, installed for every group that selects it;
+   * `group` is a real directory in this group's own store, stamped from a
+   * template.
+   */
+  source?: 'shared' | 'group';
+  /**
+   * Skills scope, top level only: the `description:` from the skill's
+   * `SKILL.md` frontmatter, so a client can label the list without fetching
+   * every skill's file. Absent when there is no SKILL.md or no description.
+   */
+  description?: string;
 }
 
 /** Every failure a caller can produce, as an HTTP status and a message. */
@@ -110,12 +156,15 @@ export interface WorkspaceListing {
   group: string;
   /** The group's directory name under `groups/`, for display. */
   folder: string;
+  /** Which plane this listing came from — echoed so a client can assert it. */
+  scope: WorkspaceScope;
   path: string;
   entries: WorkspaceEntry[];
 }
 
 export interface WorkspaceFileRead {
   ok: true;
+  scope: WorkspaceScope;
   path: string;
   /** Absolute host path — for streaming the response, never for the client. */
   absolutePath: string;
@@ -302,9 +351,28 @@ export function listWorkspace(agentGroupId: string, rawPath: string): WorkspaceL
   const resolved = resolveInside(rootResult.root, rel);
   if (!resolved.ok) return resolved;
 
+  const entries = readDirEntries(resolved.abs, (name) => (rel ? `${rel}/${name}` : name), writeDenial);
+  if ('error' in entries) return entries;
+
+  return { ok: true, group: agentGroupId, folder: rootResult.folder, scope: 'workspace', path: rel, entries };
+}
+
+/**
+ * List one directory, one level deep, as the protocol describes it.
+ *
+ * `relOf` maps a child name to the path the client passes back — the two
+ * scopes number their paths differently (`memory/index.md` in the workspace,
+ * `welcome/SKILL.md` in the skills plane, where the first segment is a skill
+ * name rather than a real directory under the root).
+ */
+function readDirEntries(
+  absDir: string,
+  relOf: (name: string) => string,
+  denialOf: (rel: string) => string | null,
+): WorkspaceEntry[] | WorkspaceFailure {
   let stat: fs.Stats;
   try {
-    stat = fs.lstatSync(resolved.abs);
+    stat = fs.lstatSync(absDir);
   } catch {
     return { ok: false, status: 404, error: 'not found' };
   }
@@ -313,23 +381,23 @@ export function listWorkspace(agentGroupId: string, rawPath: string): WorkspaceL
 
   let names: string[];
   try {
-    names = fs.readdirSync(resolved.abs);
+    names = fs.readdirSync(absDir);
   } catch (err) {
     return { ok: false, status: 500, error: `could not read directory: ${(err as Error).message}` };
   }
 
   const entries: WorkspaceEntry[] = [];
   for (const name of names) {
-    const childRel = rel ? `${rel}/${name}` : name;
+    const childRel = relOf(name);
     let childStat: fs.Stats;
     try {
-      childStat = fs.lstatSync(path.join(resolved.abs, name));
+      childStat = fs.lstatSync(path.join(absDir, name));
     } catch {
       // Vanished between readdir and lstat — the agent is live in here.
       continue;
     }
     const type = entryType(childStat);
-    const denial = writeDenial(childRel);
+    const denial = denialOf(childRel);
     entries.push({
       name,
       path: childRel,
@@ -341,14 +409,16 @@ export function listWorkspace(agentGroupId: string, rawPath: string): WorkspaceL
     });
   }
 
-  entries.sort((a, b) => {
+  return sortEntries(entries);
+}
+
+function sortEntries(entries: WorkspaceEntry[]): WorkspaceEntry[] {
+  return entries.sort((a, b) => {
     const aDir = a.type === 'dir' ? 0 : 1;
     const bDir = b.type === 'dir' ? 0 : 1;
     if (aDir !== bDir) return aDir - bDir;
     return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
   });
-
-  return { ok: true, group: agentGroupId, folder: rootResult.folder, path: rel, entries };
 }
 
 /**
@@ -374,6 +444,7 @@ export function readWorkspaceFile(agentGroupId: string, rawPath: string): Worksp
   const denial = writeDenial(rel);
   return {
     ok: true,
+    scope: 'workspace',
     path: rel,
     absolutePath: resolved.abs,
     size: contents.stat.size,
@@ -573,5 +644,251 @@ function checkPrecondition(pre: WorkspacePrecondition, currentEtag: string | nul
     status: 428,
     error:
       'precondition required: send If-Match with the ETag you read, If-Match: * to overwrite, or If-None-Match: * to create',
+  };
+}
+
+/* ------------------------------------------------------------------------ *
+ * The skills plane (`scope=skills`)
+ *
+ * Read-only, and rooted somewhere else entirely: a skill the container gets is
+ * almost never a file in the group directory. The authority is the per-group
+ * skill store the container mounts at `~/.claude/skills`, which
+ * `syncSkillSymlinks` (container-runner.ts) rewrites on every spawn from the
+ * group's `container.json` selection. Reading THAT is what makes the answer
+ * match the container instead of restating a config field that says `"all"`.
+ * ------------------------------------------------------------------------ */
+
+/** One skill the group has, resolved to a directory that exists on the host. */
+export interface GroupSkill {
+  name: string;
+  /** Absolute host path of the skill directory. */
+  dir: string;
+  source: 'shared' | 'group';
+}
+
+/** Container path prefix the store's shared-skill symlinks point at. */
+const CONTAINER_SKILLS_PREFIX = '/app/skills/';
+
+/** Where the container's `~/.claude/skills` lives on the host. */
+function skillStoreDir(agentGroupId: string): string {
+  return path.join(DATA_DIR, 'v2-sessions', agentGroupId, '.claude-shared', 'skills');
+}
+
+/**
+ * Every skill this group's container gets, sorted by name.
+ *
+ * Two entry shapes in the store, because two things put them there: a symlink
+ * to `/app/skills/<name>` (a shared skill, selected by container.json) is
+ * mapped back to `container/skills/<name>` on the host, and a real directory
+ * (stamped from a template by `create-agent.ts`) is already a host path.
+ *
+ * An entry that resolves to nothing on the host — a symlink to some other
+ * container path, a shared skill deleted from `container/skills/` since the
+ * last spawn — is omitted rather than listed as broken. The store is a spawn
+ * artifact, not a record: the next spawn prunes it, and a client cannot act on
+ * a skill whose files are not there to read.
+ *
+ * A group that has never spawned has no store and gets an empty list, not a
+ * `404` — nothing is wrong, the container simply has not been built yet.
+ */
+export function listGroupSkills(agentGroupId: string): GroupSkill[] {
+  const store = skillStoreDir(agentGroupId);
+  let names: string[];
+  try {
+    names = fs.readdirSync(store);
+  } catch {
+    return [];
+  }
+
+  const skills: GroupSkill[] = [];
+  for (const name of names) {
+    if (name.startsWith('.')) continue;
+    const entry = path.join(store, name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(entry);
+    } catch {
+      continue;
+    }
+
+    if (stat.isDirectory()) {
+      skills.push({ name, dir: entry, source: 'group' });
+      continue;
+    }
+    if (!stat.isSymbolicLink()) continue;
+
+    let target: string;
+    try {
+      target = fs.readlinkSync(entry);
+    } catch {
+      continue;
+    }
+    if (!target.startsWith(CONTAINER_SKILLS_PREFIX)) continue;
+    const shared = path.join(SHARED_SKILLS_DIR, path.basename(target));
+    // The link target is a container path; the host copy is what we serve, and
+    // it has to be a real directory under container/skills/ — a name with a
+    // slash in it would otherwise walk out of that tree.
+    if (path.dirname(shared) !== SHARED_SKILLS_DIR) continue;
+    try {
+      if (!fs.statSync(shared).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    skills.push({ name, dir: shared, source: 'shared' });
+  }
+
+  return skills.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+}
+
+/**
+ * The `description:` from a skill's `SKILL.md` frontmatter, or undefined.
+ *
+ * A deliberately small YAML reader rather than a parser dependency: the field
+ * is a label for a list item, and the failure mode of getting it wrong is a
+ * missing subtitle. Handles the one shape skills actually use — `description:`
+ * on one line, optionally continued by indented lines.
+ */
+function readSkillDescription(dir: string): string | undefined {
+  let head: string;
+  try {
+    const fd = fs.openSync(path.join(dir, 'SKILL.md'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const buf = Buffer.alloc(8192);
+      const read = fs.readSync(fd, buf, 0, buf.length, 0);
+      head = buf.subarray(0, read).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+
+  if (!head.startsWith('---\n')) return undefined;
+  const end = head.indexOf('\n---', 3);
+  const lines = head.slice(4, end === -1 ? undefined : end).split('\n');
+
+  const index = lines.findIndex((line) => /^description:/.test(line));
+  if (index === -1) return undefined;
+  const parts = [lines[index].replace(/^description:\s*/, '')];
+  for (let i = index + 1; i < lines.length && /^\s+\S/.test(lines[i]); i++) parts.push(lines[i].trim());
+
+  const text = parts
+    .join(' ')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+  return text || undefined;
+}
+
+/** The group's folder name, or a `404` — the skills plane's group check. */
+function skillsGroupFolder(agentGroupId: string): { ok: true; folder: string } | WorkspaceFailure {
+  const group = agentGroupId ? getAgentGroup(agentGroupId) : undefined;
+  if (!group) return { ok: false, status: 404, error: 'unknown agent group' };
+  return { ok: true, folder: group.folder };
+}
+
+/**
+ * Split a skills-plane path into the skill and the path inside it. The first
+ * segment is a skill NAME, not a directory under a common root, so it is
+ * matched against the resolved list rather than joined onto anything.
+ */
+function resolveSkillPath(
+  agentGroupId: string,
+  rel: string,
+): { ok: true; skill: GroupSkill; inner: string } | WorkspaceFailure {
+  const [name, ...rest] = rel.split('/');
+  const skill = listGroupSkills(agentGroupId).find((s) => s.name === name);
+  if (!skill) return { ok: false, status: 404, error: `this agent group has no skill named ${name}` };
+  return { ok: true, skill, inner: rest.join('/') };
+}
+
+/**
+ * List the group's skills, or one directory inside one of them.
+ *
+ * The empty path is the index: one entry per skill, each carrying its source
+ * and its `SKILL.md` description. Below that it is an ordinary directory
+ * listing rooted at the skill.
+ */
+export function listSkills(agentGroupId: string, rawPath: string): WorkspaceListing | WorkspaceFailure {
+  const group = skillsGroupFolder(agentGroupId);
+  if (!group.ok) return group;
+
+  const rel = normalizeWorkspacePath(rawPath);
+  if (rel === null) return { ok: false, status: 400, error: 'invalid path' };
+
+  const listing = { ok: true as const, group: agentGroupId, folder: group.folder, scope: 'skills' as const };
+
+  if (rel === '') {
+    const entries: WorkspaceEntry[] = [];
+    for (const skill of listGroupSkills(agentGroupId)) {
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(skill.dir);
+      } catch {
+        continue;
+      }
+      const description = readSkillDescription(skill.dir);
+      entries.push({
+        name: skill.name,
+        path: skill.name,
+        type: 'dir',
+        modified: isoOf(stat),
+        writable: false,
+        reason: SKILLS_READ_ONLY,
+        source: skill.source,
+        ...(description ? { description } : {}),
+      });
+    }
+    return { ...listing, path: '', entries };
+  }
+
+  const resolvedSkill = resolveSkillPath(agentGroupId, rel);
+  if (!resolvedSkill.ok) return resolvedSkill;
+  const { skill, inner } = resolvedSkill;
+
+  const resolved = resolveInside(skill.dir, inner);
+  if (!resolved.ok) return resolved;
+
+  const entries = readDirEntries(
+    resolved.abs,
+    (name) => `${rel}/${name}`,
+    () => SKILLS_READ_ONLY,
+  );
+  if ('error' in entries) return entries;
+
+  return { ...listing, path: rel, entries };
+}
+
+/** Stat one file inside a skill and compute its ETag. Read-only throughout. */
+export function readSkillFile(agentGroupId: string, rawPath: string): WorkspaceFileRead | WorkspaceFailure {
+  const group = skillsGroupFolder(agentGroupId);
+  if (!group.ok) return group;
+
+  const rel = normalizeWorkspacePath(rawPath);
+  if (rel === null) return { ok: false, status: 400, error: 'invalid path' };
+  if (rel === '') return { ok: false, status: 400, error: 'path required' };
+
+  const resolvedSkill = resolveSkillPath(agentGroupId, rel);
+  if (!resolvedSkill.ok) return resolvedSkill;
+  const { skill, inner } = resolvedSkill;
+  if (inner === '') return { ok: false, status: 400, error: 'not a file' };
+
+  const resolved = resolveInside(skill.dir, inner);
+  if (!resolved.ok) return resolved;
+
+  const contents = readRegularFile(resolved.abs);
+  if ('error' in contents) return contents;
+
+  return {
+    ok: true,
+    scope: 'skills',
+    path: rel,
+    absolutePath: resolved.abs,
+    size: contents.stat.size,
+    modified: isoOf(contents.stat),
+    etag: etagFor(contents.buffer),
+    contentType: contentTypeFor(rel),
+    writable: false,
+    reason: SKILLS_READ_ONLY,
   };
 }
