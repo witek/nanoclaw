@@ -163,17 +163,22 @@ Key files: `src/container-restart.ts`, `src/container-runner.ts` (`killContainer
 
 API keys, OAuth tokens, and auth credentials are managed by the OneCLI gateway. Secrets are injected into per-agent containers at request time — none are passed in env vars or through chat context. The container agent sees this via the `onecli-gateway` container skill (`container/skills/onecli-gateway/SKILL.md`), which teaches it how the proxy works, how to handle auth errors, and to never ask for raw credentials. Host-side wiring: `src/modules/approvals/onecli-approvals.ts`, `ensureAgent()` in `container-runner.ts`. Run `onecli --help`.
 
-### Secret modes
+### Agent grants (formerly secret modes)
 
-Auto-created agents default to `all` secret mode — every vault secret whose host pattern matches is injected automatically, so the common case needs no per-agent setup. If an agent is in `selective` mode it gets no secrets until you assign them, which shows up as a `401` from an API whose credential *is* in the vault. The SDK can't change this; use the CLI (or the web UI at `http://127.0.0.1:10254`):
+**Secret mode is gone.** `PATCH /v1/agents/:id/secret-mode` answers `410 GONE` — "agents are always selective now" — and `onecli agents set-secret-mode` / `set-secrets` are marked RETIRED. There is no longer any mode in which a vault secret reaches an agent that was not explicitly granted it. Credentials are attached per agent, one grant at a time:
 
 ```bash
-onecli agents list                                          # check secretMode
-onecli agents set-secret-mode --id <agent-id> --mode all    # inject all matching secrets
-onecli agents set-secrets --id <agent-id> --secret-ids ...  # or stay selective, assign specific ones
+onecli agents grants list --id <agent-id>                              # what this agent can use
+onecli agents grants attach-secret --id <agent-id> --secret-id <id>    # give it a credential
+onecli agents grants attach-connection --id <agent-id> --connection-id <id>
+onecli secrets list                                                    # secret ids
 ```
 
-No container restart needed — the gateway looks up secrets per request.
+An agent with no grant for a host 401s with *"credentials exist in OneCLI but this agent does not have access"* plus a URL to the connections page. `onecli agents credentials --id <agent-id>` is the read-only view of what it can actually reach.
+
+**The host restores the old default on creation.** `ensureAgent` creates an agent with zero grants, so a freshly spawned agent group would 401 on its first message. `grantAllVaultSecrets` (`src/onecli-grants.ts`) attaches every project *secret* right after creation — secrets only, never app connections, and only when `ensureAgent` reports `created: true`, so detaching a secret from one agent by hand sticks. A failed grant is logged, not thrown: the container still spawns.
+
+No container restart needed after a grant — the gateway looks up credentials per request.
 
 ### Requiring approval for credential use
 

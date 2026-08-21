@@ -44,6 +44,7 @@ import {
   type ProviderContainerContribution,
   type VolumeMount,
 } from './providers/provider-container-registry.js';
+import { grantAllVaultSecrets } from './onecli-grants.js';
 import {
   heartbeatPath,
   markContainerRunning,
@@ -537,7 +538,11 @@ async function buildContainerArgs(
   // the throw, leaves the inbound message pending, and the next sweep tick
   // retries.
   if (agentIdentifier) {
-    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });
+    // A brand-new agent has no grants, so its first API call 401s. Restore the
+    // old `secretMode: 'all'` default over the grants API that replaced it —
+    // see src/onecli-grants.ts. Creation only, and never fatal.
+    const { created } = await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });
+    if (created) await grantAllVaultSecrets(agentIdentifier);
   }
   const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });
   if (!onecliApplied) {

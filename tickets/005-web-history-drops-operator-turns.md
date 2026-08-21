@@ -30,7 +30,8 @@ Response: `18` turns, `hasMore: false`, with these `seq` values:
 ```
 
 **`seq` 18 and 20 are absent**, and `hasMore: false` says there is no
-unfetched page they could be hiding in. `seq` 1 is absent too.
+unfetched page they could be hiding in. (`seq` 1 is absent as well, but that
+is normal — a freshly created conversation also starts at 2.)
 
 The gaps are exactly where operator turns belong. The last four turns
 returned are:
@@ -57,7 +58,7 @@ general dropout.
 | Messaging group | `b09de872-2443-4424-854b-d037876890ed` |
 | Session | `sess-1787166522784-mqtji7` |
 | Agent group | `ag-1786727838061-xmi3e4` |
-| Missing `seq` | 18 and 20 (also 1) |
+| Missing `seq` | 18 and 20 |
 | Last surviving operator turn | `seq` 16, `web-1787266331593-v4dmyr:ag-1786727838061-xmi3e4`, `2026-08-20T22:52:11.593Z` |
 | Window the losses fall in | `2026-08-20T22:52:11Z` … `2026-08-20T22:52:34Z` |
 
@@ -152,3 +153,33 @@ pagination cursor, so renumbering existing rows would invalidate every client
 cursor to fix scrollback nobody is re-reading. Conversation
 `c-1787166466113-zts4y1` still renders turn 16 above turn 17. New turns in that
 session order correctly.
+
+## Resolution
+
+Fixed by `fc9313cc` "Allocate session seq against both message tables".
+
+Verified 2026-08-21 against the running host (started 13:54:12, after the fix
+commit at 13:53:25) using agent `ui-test-dummy`
+(`ag-1787314327538-fkaqwm`). New conversation `c-1787314439298-6ihypc`, three
+operator messages sent back to back:
+
+```
+seqs: 2,3,4,5,6,7   — no gaps, strict user/agent alternation
+```
+
+All three operator turns survive the round trip, and `seq` order agrees with
+timestamp order — the skew described above did not recur.
+
+**Two caveats.**
+
+The overlap that produced the original bug was not truly reproduced:
+`ui-test-dummy` has no API credentials, so each reply was a 401 returned in
+under a second. No operator message went in while the agent was genuinely
+mid-turn. Worth re-running against an agent that can do slow real work before
+treating this as fully closed.
+
+Existing damage is permanent. `c-1787166466113-zts4y1` still returns
+`…,16,17,19,21`; the rows at 18 and 20 were never written and cannot be
+recovered. Any transcript damaged before the fix stays damaged, silently —
+which is the argument for the second scope item above (deciding what `history`
+should do about a `seq` gap it cannot fill).
