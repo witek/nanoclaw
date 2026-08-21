@@ -328,14 +328,23 @@ describe('web channel cards', () => {
 
     await adapter.deliver(id, null, {
       kind: 'chat-sdk',
-      content: { type: 'ask_question', questionId: 'q-1', title: 'Which environment?', options: ['staging'] },
+      content: {
+        type: 'ask_question',
+        questionId: 'q-1',
+        title: 'Which environment?',
+        question: 'Where should this release go?',
+        options: ['staging'],
+      },
     });
 
+    // The row has no column for the body — it is merged from the payload, or
+    // the operator gets a title and two buttons and no question (tickets/008).
     expect(await client.next()).toMatchObject({
       type: 'approval',
       approvalId: 'q-1',
       kind: 'question',
       title: 'Which environment?',
+      question: 'Where should this release go?',
       options: [
         { label: 'staging', value: 'staging' },
         { label: 'production', value: 'production' },

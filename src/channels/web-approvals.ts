@@ -120,7 +120,17 @@ function frameFromApproval(row: PendingApproval, conversationId: string): WebCar
   };
 }
 
-function frameFromQuestion(row: PendingQuestion, conversationId: string): WebCardFrame {
+/**
+ * `pending_questions` stores a title and options and nothing else — the body
+ * of an `ask_question` is not a column, so a frame built from the row alone
+ * has no question to show (tickets/008). The live payload does carry it, and
+ * delivery hands it to us, so it is merged in here when we have it. A card
+ * re-offered from `openCardFrames()` after a host restart has no payload left
+ * to merge and renders title + buttons, as it did before. Closing that gap
+ * means giving the row a `question` column, which is host-side work outside
+ * this adapter.
+ */
+function frameFromQuestion(row: PendingQuestion, conversationId: string, question = ''): WebCardFrame {
   return {
     type: 'approval',
     approvalId: row.question_id,
@@ -128,7 +138,7 @@ function frameFromQuestion(row: PendingQuestion, conversationId: string): WebCar
     conversationId,
     ...sessionContext(row.session_id),
     title: row.title,
-    question: '',
+    question,
     options: toOptions(row.options),
     createdAt: row.created_at,
   };
@@ -150,8 +160,9 @@ export function cardFrameForDelivery(conversationId: string, content: Record<str
   const approval = hasTable(getDb(), 'pending_approvals') ? getPendingApproval(approvalId) : undefined;
   if (approval) return frameFromApproval(approval, conversationId);
 
+  const body = typeof content.question === 'string' ? content.question : '';
   const question = hasTable(getDb(), 'pending_questions') ? getPendingQuestion(approvalId) : undefined;
-  if (question) return frameFromQuestion(question, conversationId);
+  if (question) return frameFromQuestion(question, conversationId, body);
 
   const title = typeof content.title === 'string' ? content.title : '';
   const rawOptions = Array.isArray(content.options) ? (content.options as NormalizedOption[]) : [];
@@ -162,7 +173,7 @@ export function cardFrameForDelivery(conversationId: string, content: Record<str
     kind: 'question',
     conversationId,
     title,
-    question: typeof content.question === 'string' ? content.question : '',
+    question: body,
     options: toOptions(rawOptions),
     createdAt: new Date().toISOString(),
   };
