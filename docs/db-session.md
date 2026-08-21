@@ -113,12 +113,18 @@ Written by `writeSessionRouting()` on every container wake, derived from `sessio
 
 Every message (in or out) gets a monotonic integer `seq`, unique *within the session* across both tables.
 
-- **Host writes even seq** (2, 4, 6, …) to `messages_in` — `nextEvenSeq()` at `src/db/session-db.ts:75`.
-- **Container writes odd seq** (1, 3, 5, …) to `messages_out` — logic at `container/agent-runner/src/db/messages-out.ts:54` (`max % 2 === 0 ? max + 1 : max + 2`), reading `MAX(seq)` across *both* tables to preserve global ordering.
+- **Host writes even seq** (2, 4, 6, …) to `messages_in` — `nextEvenSeq()` in `src/db/session-db.ts`.
+- **Container writes odd seq** (1, 3, 5, …) to `messages_out` — `writeMessageOut()` in `container/agent-runner/src/db/messages-out.ts`.
+- **Host writes into `messages_out` directly** (`writeOutboundDirect()` in `src/session-manager.ts`, for command-gate denials) stay on *even* seq — a host write keeps host parity regardless of which table it lands in.
 
-Why disjoint? `seq` is the agent-facing message ID. When the agent calls `edit_message(seq=5)` or `add_reaction(seq=6)`, `getMessageIdBySeq()` uses the parity to route the lookup: odd → `messages_out`, even → `messages_in`. The parity alone disambiguates without a join. Collisions would break editing.
+Both sides read `MAX(seq)` across **both** tables before allocating. This is load-bearing twice over:
 
-If you add a code path that writes to either table, preserve parity — the invariant isn't enforced by a constraint, only by the two helper functions.
+- **Ordering.** Neither table alone knows how far the counter has advanced — the host's `MAX(seq)` over `messages_in` says nothing about the odd values the container has since written. An allocator that reads only its own table hands out values that are already behind, and then a message the operator sends *after* an agent turn sorts *before* it. Everything that orders by `seq` (the web `history` projection, the agent's own transcript) renders the answer above the question. See `tickets/005-web-history-drops-operator-turns.md`.
+- **Disjointness.** `seq` is the agent-facing message ID. When the agent calls `edit_message(seq=5)` or `add_reaction(seq=6)`, `getMessageIdBySeq()` uses the parity to route the lookup: odd → `messages_out`, even → `messages_in`. The parity alone disambiguates without a join. Collisions would break editing.
+
+`seq` orders messages; it does not count them. Gaps are normal — each side skips every value the other didn't take — so a gap is never evidence of a lost row.
+
+If you add a code path that writes to either table, use one of the helpers above rather than inlining `MAX(seq) + 2`: neither parity nor cross-table allocation is enforced by a constraint.
 
 ---
 

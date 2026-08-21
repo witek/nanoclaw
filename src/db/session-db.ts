@@ -5,8 +5,12 @@
  * shared between host and container. Callers own the connection lifecycle
  * (open-write-close per op). See session-manager.ts header for invariants.
  */
+import fs from 'fs';
+import path from 'path';
+
 import Database from 'better-sqlite3';
 
+import { log } from '../log.js';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
 
 /** Apply the inbound or outbound schema to a DB file. Idempotent. */
@@ -80,15 +84,83 @@ export function replaceDestinations(db: Database.Database, entries: DestinationR
 // ---------------------------------------------------------------------------
 
 /**
- * Next even seq number for host-owned inbound.db.
+ * Highest `seq` in this session's *other* DB file, or 0 if there isn't one.
+ *
+ * `seq` is a session-wide counter split by parity across two files, so neither
+ * side can allocate correctly from its own table alone: the host's `MAX(seq)`
+ * over `messages_in` says nothing about the odd values the container has since
+ * written to `messages_out`. The container already reads both (see
+ * `writeMessageOut` in `container/agent-runner/src/db/messages-out.ts`); this
+ * is the host's half of that same rule.
+ *
+ * The sibling is located from `db.name` rather than passed in, because every
+ * caller here holds only the inbound handle, and the two files are always
+ * siblings in the session folder (`session-manager.ts` builds both paths).
+ * Anything else — an in-memory DB, a bare temp file, a session folder mid
+ * re-provision — has no sibling to read, and falls back to local-only
+ * allocation, which is what this did before.
+ *
+ * Reading is safe against a live container: outbound.db is opened read-only,
+ * and both sides run `journal_mode = DELETE` with a busy timeout.
+ */
+function siblingMaxSeq(db: Database.Database): number {
+  const self = db.name;
+  const base = self ? path.basename(self) : '';
+  const other = base === 'inbound.db' ? 'outbound.db' : base === 'outbound.db' ? 'inbound.db' : null;
+  if (!other) return 0;
+  const siblingPath = path.join(path.dirname(self), other);
+  if (!fs.existsSync(siblingPath)) return 0;
+  let sibling: Database.Database | null = null;
+  try {
+    sibling = new Database(siblingPath, { readonly: true, fileMustExist: true });
+    sibling.pragma('busy_timeout = 5000');
+    const table = other === 'inbound.db' ? 'messages_in' : 'messages_out';
+    return (sibling.prepare(`SELECT COALESCE(MAX(seq), 0) AS m FROM ${table}`).get() as { m: number }).m;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- seq allocation must never fail a message write
+  } catch (err) {
+    // Losing the sibling read costs ordering, not durability: fall back to
+    // local-only allocation rather than dropping the message.
+    log.warn('Sibling seq read failed; allocating seq from one table only', { err, siblingPath });
+    return 0;
+  } finally {
+    sibling?.close();
+  }
+}
+
+/** Next value of the given parity above `maxSeq`. `maxSeq` 0 → 2 (even) / 1 (odd). */
+function nextOfParity(maxSeq: number, parity: 0 | 1): number {
+  const next = maxSeq + 1;
+  return next % 2 === parity ? next : next + 1;
+}
+
+/**
+ * Next even seq number for a host write, allocated against BOTH session tables.
+ *
+ * Even parity is the host's half of the split; the value must still clear the
+ * container's odd writes, or a message the operator sends after an agent turn
+ * sorts *before* it, and every consumer that orders by `seq` (web `history`,
+ * the agent's own transcript) renders the answer above the question.
  *
  * Exported so the scheduling module's task helpers can maintain the
  * host-writes-even-seq invariant without duplicating the logic. Not part of
  * the general public API — imported by `src/modules/scheduling/db.ts` only.
  */
 export function nextEvenSeq(db: Database.Database): number {
-  const maxSeq = (db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages_in').get() as { m: number }).m;
-  return maxSeq < 2 ? 2 : maxSeq + 2 - (maxSeq % 2);
+  const localMax = (db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages_in').get() as { m: number }).m;
+  return nextOfParity(Math.max(localMax, siblingMaxSeq(db)), 0);
+}
+
+/**
+ * Next even seq number for the host's direct write into `messages_out`.
+ *
+ * Same rule as `nextEvenSeq`, from the other file: the host stays on even
+ * values even when writing to the container-owned table, so a host-injected
+ * outbound row can never collide with the odd id space `getMessageIdBySeq`
+ * resolves for the agent.
+ */
+export function nextEvenOutboundSeq(db: Database.Database): number {
+  const localMax = (db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages_out').get() as { m: number }).m;
+  return nextOfParity(Math.max(localMax, siblingMaxSeq(db)), 0);
 }
 
 export function insertMessage(

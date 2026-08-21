@@ -37,6 +37,7 @@ import {
   upsertSessionRouting,
   insertMessage,
   migrateMessagesInTable,
+  nextEvenOutboundSeq,
 } from './db/session-db.js';
 import { log } from './log.js';
 import type { Session } from './types.js';
@@ -426,9 +427,10 @@ export function writeOutboundDirect(
   try {
     db.prepare(
       `INSERT OR IGNORE INTO messages_out (id, seq, timestamp, kind, platform_id, channel_type, thread_id, content)
-       VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 2 FROM messages_out), ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       message.id,
+      nextEvenOutboundSeq(db),
       new Date().toISOString(),
       message.kind,
       message.platformId,

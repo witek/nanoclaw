@@ -30,10 +30,21 @@
  *   read, not turns anybody typed here, and would render as duplicates.
  *
  * Ordering is `seq`, the session-wide monotonic counter: the host writes even
- * values to `messages_in`, the container odd ones to `messages_out`, and the
- * two are allocated against `MAX(seq)` across both tables. Interleaving by
- * `seq` therefore reproduces true conversational order, which sorting on
- * timestamps across two independently-written files would not.
+ * values to `messages_in`, the container odd ones to `messages_out`, and both
+ * sides allocate against `MAX(seq)` across both tables (`nextEvenSeq` in
+ * `src/db/session-db.ts`, `writeMessageOut` in the agent-runner). Interleaving
+ * by `seq` therefore reproduces true conversational order, which sorting on
+ * timestamps across two independently-written files would not — and note the
+ * timestamps genuinely can disagree with `seq`, because a row is stamped when
+ * its author wrote it and ordered by when it was allocated.
+ *
+ * `seq` orders turns; it does not count them. A page's `seq` values are
+ * expected to be sparse, and a gap is not a dropped turn: parity alone skips
+ * every value the other side didn't use, and this projection then filters
+ * whole classes of row (system, task_log, agent-to-agent, echo/self context,
+ * undelivered output). So `hasMore: false` over `2,3,…,17,19,21` is an honest
+ * answer, and gap-detection here would report nothing but noise. Turn loss, if
+ * it ever happens, has to be caught where rows are written, not here.
  */
 import fs from 'fs';
 
