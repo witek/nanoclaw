@@ -147,10 +147,9 @@ Web auth today authenticates **the channel, not a person**:
 
 - `WEB_AUTH_TOKEN` — one shared secret (bearer header on `/api`, `bearer.<b64url>`
   subprotocol on upgrade, since protocol 8 / ticket 001)
-- `WEB_USER_ID` (default `'default'`) — every message is stamped
-  `senderId: web:<userId>`, and the docstring is explicit: *"Every conversation
-  carries the SAME sender — whoever can reach the loopback port is the one
-  operator."*
+- `SENDER_ID` (`web:default`, a constant since `WEB_USER_ID` was dropped) —
+  every message is stamped with it, and the docstring is explicit: *"whoever can
+  reach the loopback port holds the token, and the token is the operator."*
 
 For a single-operator UI this is coherent, and it already works end to end:
 `web:default` exists in `users` and holds a global `owner` role, so

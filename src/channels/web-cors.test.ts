@@ -157,7 +157,7 @@ describe('web channel HTTP routes under CORS', () => {
       created_at: new Date().toISOString(),
     } as Parameters<typeof createAgentGroup>[0]);
     port = await getFreePort();
-    adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
   });
 

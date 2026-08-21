@@ -405,8 +405,8 @@ frame. Design the sidebar for an ever-growing list — archive/hide client-side
 rather than promising removal.
 
 **Messages are dropped silently if the sender is unknown.** All conversations
-send as `web:<WEB_USER_ID>` (default `web:default`). That user must exist and
-have access, or the host drops the message *after* you already got an `ack` —
+send as `web:default` — one fixed identity, not configurable. That user must
+exist and have access, or the host drops the message *after* you already got an `ack` —
 the ack means "handed to the router", not "delivered to an agent". If replies
 never come and the logs say `MESSAGE DROPPED — unknown sender (strict policy)`,
 that is this.
@@ -464,7 +464,6 @@ Set in NanoClaw's `.env`; the adapter reads them at startup.
 | `WEB_ENABLED` | — | Must be `true` (any value other than unset/`false`) or the channel never starts |
 | `WEB_CHANNEL_PORT` | `8767` | Listen port, always on `127.0.0.1` |
 | `WEB_AUTH_TOKEN` | generated | Shared token, presented as a header or subprotocol — never in a URL. Unset generates one into `data/web-auth-token`; it never disables auth |
-| `WEB_USER_ID` | `default` | Handle half of the operator identity `web:<id>` |
 | `WEB_ALLOWED_ORIGINS` | loopback | Comma-separated origins allowed to read the `/api` routes in script; `*` echoes any. Replaces the loopback default |
 
 Changing any of these needs a NanoClaw restart. New agent groups appear in

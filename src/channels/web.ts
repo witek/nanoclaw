@@ -150,6 +150,20 @@ function offeredProtocols(req: http.IncomingMessage): string[] {
 const CHANNEL = 'web';
 
 /**
+ * The sender every web message carries. Fixed, not configurable: whoever can
+ * reach the loopback port holds the token, and the token is the operator —
+ * there is no second identity for the channel to distinguish.
+ *
+ * Deriving it from the conversation instead would mint a new unknown user per
+ * conversation, which `strict` then drops. Making it configurable (the former
+ * `WEB_USER_ID`) only ever moved the address away from the `user_roles` grant
+ * that makes it work, producing the same silent drop — so the constant is the
+ * whole feature. A `users` row for this id, with access to the agent groups
+ * being addressed, is a setup precondition of the channel.
+ */
+const SENDER_ID = `${CHANNEL}:default`;
+
+/**
  * Single-operator localhost transport, wired manually: every line is for the
  * agent, senders are whoever can reach the local port ('strict' keeps
  * auto-create off), no threads and no mention concept — a conversation is a
@@ -181,13 +195,6 @@ interface WebAdapterOptions {
    * `resolveAuthToken` mints and persists one when the operator set none.
    */
   authToken: string;
-  /**
-   * Handle half of the operator's user id (`web:<userId>`). Every conversation
-   * carries the SAME sender — whoever can reach the loopback port is the one
-   * operator. Deriving it from the conversation instead would mint a new
-   * unknown user per conversation, which `strict` then drops.
-   */
-  userId: string;
   /**
    * Origins allowed to read `/api` responses in script. Empty means the
    * default loopback-only policy; `['*']` echoes whatever origin asks. Never
@@ -446,7 +453,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     const content: Record<string, unknown> = {
       text,
       sender: 'Web',
-      senderId: `web:${opts.userId}`,
+      senderId: SENDER_ID,
     };
     if (claimed.length > 0) {
       // base64 `data` is what the host's inbound pipeline consumes:
@@ -880,23 +887,16 @@ export function resolveAuthToken(configured: string | null, tokenPath: string = 
 
 registerChannelAdapter(CHANNEL, {
   factory: () => {
-    const env = readEnvFile([
-      'WEB_ENABLED',
-      'WEB_CHANNEL_PORT',
-      'WEB_AUTH_TOKEN',
-      'WEB_USER_ID',
-      'WEB_ALLOWED_ORIGINS',
-    ]);
+    const env = readEnvFile(['WEB_ENABLED', 'WEB_CHANNEL_PORT', 'WEB_AUTH_TOKEN', 'WEB_ALLOWED_ORIGINS']);
     const enabled = process.env.WEB_ENABLED || env.WEB_ENABLED;
     if (!enabled || enabled === 'false') return null;
 
     const portStr = process.env.WEB_CHANNEL_PORT || env.WEB_CHANNEL_PORT || '8767';
     const port = parseInt(portStr, 10);
     const authToken = resolveAuthToken(process.env.WEB_AUTH_TOKEN || env.WEB_AUTH_TOKEN || null);
-    const userId = process.env.WEB_USER_ID || env.WEB_USER_ID || 'default';
     const allowedOrigins = parseAllowedOrigins(process.env.WEB_ALLOWED_ORIGINS || env.WEB_ALLOWED_ORIGINS);
 
-    return createWebAdapter({ port, authToken, userId, allowedOrigins });
+    return createWebAdapter({ port, authToken, allowedOrigins });
   },
   defaults: WEB_DEFAULTS,
 });

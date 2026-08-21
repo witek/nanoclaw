@@ -170,7 +170,7 @@ describe('web channel adapter', () => {
     seedAgent('ag-nano', 'Nano');
     seedAgent('ag-scout', 'Scout');
     port = await getFreePort();
-    adapter = createWebAdapter({ port, authToken: TEST_TOKEN, userId: 'default' });
+    adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
     setup = makeSetup();
     await adapter.setup(setup);
   });
@@ -464,7 +464,7 @@ describe('web channel conversation registry', () => {
 
   it('rebuilds conversations from the DB across a restart', async () => {
     const firstPort = await getFreePort();
-    const first = createWebAdapter({ port: firstPort, authToken: TEST_TOKEN, userId: 'default' });
+    const first = createWebAdapter({ port: firstPort, authToken: TEST_TOKEN });
     await first.setup(makeSetup());
 
     const { client } = await connected(firstPort);
@@ -473,7 +473,7 @@ describe('web channel conversation registry', () => {
     await first.teardown();
 
     const secondPort = await getFreePort();
-    const second = createWebAdapter({ port: secondPort, authToken: TEST_TOKEN, userId: 'default' });
+    const second = createWebAdapter({ port: secondPort, authToken: TEST_TOKEN });
     await second.setup(makeSetup());
 
     const reopened = await connected(secondPort);
@@ -494,7 +494,7 @@ describe('web channel adapter auth', () => {
 
   it('rejects an upgrade without the token and accepts the bearer subprotocol', async () => {
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
 
     await expect(connect(`ws://127.0.0.1:${port}`, []).open).rejects.toThrow();
@@ -516,7 +516,7 @@ describe('web channel adapter auth', () => {
 
   it('refuses an upgrade from a disallowed origin even with the right token', async () => {
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: TEST_TOKEN, userId: 'default' });
+    const adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
     await adapter.setup(makeSetup());
 
     // A page the operator happens to visit can dial a loopback WebSocket — the
@@ -547,7 +547,7 @@ describe('web channel adapter auth', () => {
 
   it('accepts an Authorization header on the upgrade, for non-browser clients', async () => {
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
 
     // `ws` in Node can do what a browser cannot: set the header directly.
@@ -567,7 +567,7 @@ describe('web channel adapter auth', () => {
 
   it('gates the file route on the bearer header, not a query parameter', async () => {
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
     seedAgent('ag-nano', 'Nano');
 
@@ -670,7 +670,7 @@ describe('web channel client uploads', () => {
     runMigrations(initTestDb());
     seedAgent('ag-nano', 'Nano');
     port = await getFreePort();
-    adapter = createWebAdapter({ port, authToken: TEST_TOKEN, userId: 'default' });
+    adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
     setup = makeSetup();
     await adapter.setup(setup);
   });
@@ -836,7 +836,7 @@ describe('web channel upload auth', () => {
     runMigrations(initTestDb());
     seedAgent('ag-nano', 'Nano');
     const port = await getFreePort();
-    const adapter = createWebAdapter({ port, authToken: 'secret', userId: 'default' });
+    const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
 
     expect((await httpPost(port, '/api/uploads?filename=a.txt', Buffer.from('x'), {})).status).toBe(401);
