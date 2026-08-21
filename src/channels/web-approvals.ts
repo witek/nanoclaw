@@ -52,6 +52,9 @@ const CHANNEL = 'web';
 /** One button, as the client renders it. */
 export interface WebCardOption {
   label: string;
+  /** What the button becomes once it is the answer. Omitted when it would
+   *  only repeat `label`; the client falls back to `label` either way. */
+  selectedLabel?: string;
   value: string;
   style?: OptionStyle;
 }
@@ -86,7 +89,12 @@ export interface WebCardSettled {
 }
 
 function toOptions(options: NormalizedOption[]): WebCardOption[] {
-  return options.map((o) => ({ label: o.label, value: o.value, ...(o.style ? { style: o.style } : {}) }));
+  return options.map((o) => ({
+    label: o.label,
+    ...(o.selectedLabel && o.selectedLabel !== o.label ? { selectedLabel: o.selectedLabel } : {}),
+    value: o.value,
+    ...(o.style ? { style: o.style } : {}),
+  }));
 }
 
 /** Agent + origin conversation for a card, resolved through its session. */

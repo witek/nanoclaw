@@ -502,13 +502,18 @@ or a pinned item, not as a bubble in the transcript.
   "title": "CLI: groups-restart",
   "question": "Agent \"Scout\" wants to run: `ncl groups-restart …`",
   "options": [
-    { "label": "Approve", "value": "approve", "style": "primary" },
-    { "label": "Reject",  "value": "reject",  "style": "danger" },
+    { "label": "Approve", "selectedLabel": "✅ Approved", "value": "approve", "style": "primary" },
+    { "label": "Reject",  "selectedLabel": "❌ Rejected", "value": "reject",  "style": "danger" },
     { "label": "Reject with reason…", "value": "reject_with_reason" }
   ],
   "createdAt": "2026-08-21T21:24:56.012Z"     // cards can be old. Show the age
 }
 ```
+
+**`selectedLabel` is what the button becomes once it is the answer** — the
+words the agent wrote for exactly that moment, which are frequently not the
+words on the button ("❌ Rejected", not "Reject"). It is omitted when it would
+only repeat `label`, so fall back to `label` whenever it is absent.
 
 **Two conversation ids, because they answer different questions.**
 `conversationId` is where the card was delivered — the approver's DM, which is

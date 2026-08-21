@@ -208,10 +208,12 @@ describe('web channel cards', () => {
       // needs, and rarely the conversation the card was delivered to.
       originConversationId: id,
       agentName: 'Nano',
+      // `selectedLabel` is what the button becomes once it is the answer —
+      // the agent's words for that moment, not the words on the button.
       options: [
-        { label: 'Approve', value: 'approve', style: 'primary' },
-        { label: 'Reject', value: 'reject', style: 'danger' },
-        { label: 'Reject with reason…', value: 'reject_with_reason' },
+        { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve', style: 'primary' },
+        { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject', style: 'danger' },
+        { label: 'Reject with reason…', selectedLabel: '📝 Rejected', value: 'reject_with_reason' },
       ],
     });
     client.socket.close();
@@ -339,17 +341,20 @@ describe('web channel cards', () => {
 
     // The row has no column for the body — it is merged from the payload, or
     // the operator gets a title and two buttons and no question (tickets/008).
-    expect(await client.next()).toMatchObject({
+    const card = await client.next();
+    expect(card).toMatchObject({
       type: 'approval',
       approvalId: 'q-1',
       kind: 'question',
       title: 'Which environment?',
       question: 'Where should this release go?',
-      options: [
-        { label: 'staging', value: 'staging' },
-        { label: 'production', value: 'production' },
-      ],
     });
+    // These options say nothing new when selected, so `selectedLabel` is off
+    // the wire entirely — the client falls back to `label`.
+    expect(card.options).toEqual([
+      { label: 'staging', value: 'staging' },
+      { label: 'production', value: 'production' },
+    ]);
 
     // Question rows carry their channel, so they come back from the DB on a
     // reconnect — no in-memory state involved.
