@@ -73,6 +73,14 @@
  * would stall acks and typing behind it. Text may be empty when files are
  * present: a file with no caption is still a turn.
  *
+ * Alongside the socket, three HTTP route families: `/api/files/` and
+ * `/api/uploads` carry attachments (above), and `/api/workspace` exposes the
+ * agent group's own directory — `instructions.prepend.md`, `memory/`, and
+ * whatever else the agent keeps there — so the owner can read and edit the
+ * files that decide how their agent behaves without a shell on the host. What
+ * is writable there mirrors the container's own read-only mounts; see
+ * `web-workspace.ts`.
+ *
  * Auth: WEB_AUTH_TOKEN, presented as `Authorization: Bearer <token>` on every
  * `/api` route, and on the upgrade as a `bearer.<base64url token>` entry in
  * `Sec-WebSocket-Protocol` (a browser cannot set headers on a WebSocket
@@ -125,6 +133,14 @@ import {
   sweepUploads,
 } from './web-uploads.js';
 import { readHistory } from './web-history.js';
+import {
+  MAX_WORKSPACE_WRITE_BYTES,
+  WORKSPACE_ROUTE,
+  deleteWorkspaceFile,
+  listWorkspace,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+} from './web-workspace.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
 
 /** Default page size for a `history` request, and the cap on an asked-for one. */
@@ -135,8 +151,11 @@ const HISTORY_LIMIT_MAX = 500;
  *  8 dropped `?token=` auth: the credential is a header or a subprotocol now.
  *  9 added `control` frames and `hello.capabilities` — additive on the wire,
  *  but a client cannot feature-detect a frame type the server would answer
- *  with `unknown frame type`, so the version is how it knows. */
-const PROTOCOL_VERSION = 9;
+ *  with `unknown frame type`, so the version is how it knows.
+ * 10 added the `/api/workspace` routes. Additive again, and this time a client
+ *  COULD probe (a missing route 404s), but one version to read beats a probe
+ *  per feature. */
+const PROTOCOL_VERSION = 10;
 
 /**
  * The subprotocol the server selects on a successful upgrade, and the prefix of
@@ -676,6 +695,143 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     json(req, res, 200, staged);
   }
 
+  /** One request header as a string, or undefined — never an array. */
+  function headerValue(req: http.IncomingMessage, name: string): string | undefined {
+    const raw = req.headers[name];
+    if (typeof raw === 'string') return raw;
+    return Array.isArray(raw) ? raw[0] : undefined;
+  }
+
+  /**
+   * Route one `/api/workspace` request.
+   *
+   * Two paths, four methods: `list` reads a directory, `file` reads, writes or
+   * deletes one file. The target is `?group=<agentGroupId>&path=<relative>`
+   * rather than URL path segments — a workspace path is arbitrarily deep and
+   * may hold characters that make segment decoding ambiguous, and one parsing
+   * rule for every route is worth more than a prettier URL.
+   */
+  async function handleWorkspace(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', `http://localhost:${opts.port}`);
+    const route = url.pathname.slice(WORKSPACE_ROUTE.length);
+    const group = url.searchParams.get('group') ?? '';
+    const target = url.searchParams.get('path') ?? '';
+    const method = req.method ?? 'GET';
+
+    if (!group) {
+      json(req, res, 400, { error: 'group query parameter required' });
+      return;
+    }
+
+    if (route === '/list' && (method === 'GET' || method === 'HEAD')) {
+      const result = listWorkspace(group, target);
+      if (!result.ok) {
+        json(req, res, result.status, { error: result.error });
+        return;
+      }
+      json(req, res, 200, result);
+      return;
+    }
+
+    if (route !== '/file') {
+      json(req, res, 404, { error: 'Not found' });
+      return;
+    }
+
+    if (method === 'GET' || method === 'HEAD') {
+      serveWorkspaceFile(req, res, group, target);
+      return;
+    }
+
+    if (method === 'PUT') {
+      // A declared length over the cap is refused before a byte is read, which
+      // is the difference between a client seeing `413` and a client seeing a
+      // reset connection: `readBody` protects memory by destroying the request
+      // mid-stream, and a destroyed request cannot reliably carry a response.
+      // A client that lies about (or omits) the length still hits that
+      // backstop — it just gets the abrupt version.
+      const declared = Number(headerValue(req, 'content-length') ?? '');
+      if (Number.isFinite(declared) && declared > MAX_WORKSPACE_WRITE_BYTES) {
+        json(req, res, 413, { error: `write exceeds ${MAX_WORKSPACE_WRITE_BYTES} bytes` });
+        return;
+      }
+      const body = await readBody(req, MAX_WORKSPACE_WRITE_BYTES);
+      if (!body) {
+        json(req, res, 413, { error: `write exceeds ${MAX_WORKSPACE_WRITE_BYTES} bytes` });
+        return;
+      }
+      const result = writeWorkspaceFile(group, target, body, {
+        ifMatch: headerValue(req, 'if-match'),
+        ifNoneMatch: headerValue(req, 'if-none-match'),
+      });
+      if (!result.ok) {
+        json(req, res, result.status, { error: result.error });
+        return;
+      }
+      res.setHeader('ETag', result.etag);
+      json(req, res, result.created ? 201 : 200, result);
+      return;
+    }
+
+    if (method === 'DELETE') {
+      const result = deleteWorkspaceFile(group, target, {
+        ifMatch: headerValue(req, 'if-match'),
+        ifNoneMatch: headerValue(req, 'if-none-match'),
+      });
+      if (!result.ok) {
+        json(req, res, result.status, { error: result.error });
+        return;
+      }
+      json(req, res, 200, result);
+      return;
+    }
+
+    json(req, res, 405, { error: `method not allowed: ${method}` });
+  }
+
+  /** Stream one workspace file, with the ETag an editor saves against. */
+  function serveWorkspaceFile(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    group: string,
+    target: string,
+  ): void {
+    const file = readWorkspaceFile(group, target);
+    if (!file.ok) {
+      json(req, res, file.status, { error: file.error });
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': file.contentType,
+      'Content-Length': String(file.size),
+      ETag: file.etag,
+      // Never cached: unlike an attachment, this file is mutable — the agent
+      // may be rewriting it right now — and a stale copy would be saved back
+      // over a newer version with a stale ETag, which the precondition would
+      // then correctly reject as a puzzling 412.
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      // The workspace holds agent-authored HTML and scripts; nothing from here
+      // is ever safe to render in place on the operator's origin.
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(file.path))}`,
+      ...corsHeaders(req, allowedOrigins, { expose: true }),
+    };
+
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers).end();
+      return;
+    }
+
+    res.writeHead(200, headers);
+    const stream = fs.createReadStream(file.absolutePath);
+    stream.on('error', (err) => {
+      log.warn('Workspace file stream failed', { group, path: file.path, err });
+      res.destroy();
+    });
+    stream.pipe(res);
+  }
+
   /**
    * Run one `ncl` command for the client and answer it alone.
    *
@@ -794,6 +950,18 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
             return;
           }
           void handleUpload(req, res);
+          return;
+        }
+
+        // The agent's own workspace: standing instructions, memory, working
+        // files. Same bearer auth as the rest; the write policy lives in
+        // web-workspace.ts, which mirrors the container's read-only mounts.
+        if ((req.url ?? '/').startsWith(WORKSPACE_ROUTE)) {
+          if (!authorized(req)) {
+            json(req, res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          void handleWorkspace(req, res);
           return;
         }
 

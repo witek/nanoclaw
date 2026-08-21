@@ -5,6 +5,9 @@
  * same-origin policy, which is why the socket worked from any origin from day
  * one and hid the gap. The HTTP half is different in both directions:
  *
+ *   - `PUT /api/workspace/file` is neither a safelisted method nor a
+ *     safelisted content type, and it carries `If-Match` — a custom request
+ *     header — so it preflights for three separate reasons.
  *   - `POST /api/uploads` sends `Content-Type: application/octet-stream`,
  *     which is not a safelisted value, so the browser sends `OPTIONS` first
  *     and never sends the body unless that preflight succeeds.
@@ -34,7 +37,7 @@
 import type http from 'http';
 
 /** Methods the routes actually implement, advertised on a preflight. */
-const ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS';
+const ALLOWED_METHODS = 'GET, HEAD, POST, PUT, DELETE, OPTIONS';
 
 /**
  * Request headers a client may set. `content-type` is what forces the
@@ -42,14 +45,16 @@ const ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS';
  * only accepted form on these routes, so allowing it here is load-bearing, not
  * a convenience for non-browser clients.
  */
-const ALLOWED_HEADERS = 'content-type, authorization';
+const ALLOWED_HEADERS = 'content-type, authorization, if-match, if-none-match';
 
 /**
- * Response headers a script may read off `/api/files/`. `Content-Length` and
- * `Content-Disposition` are the two a client needs to show a size and decide
- * between rendering and offering a download.
+ * Response headers a script may read off `/api/files/` and the workspace
+ * routes. `Content-Length` and `Content-Disposition` are the two a client
+ * needs to show a size and decide between rendering and offering a download;
+ * `ETag` is the version a workspace editor must send back on save, and a
+ * cross-origin read cannot see it unless it is named here.
  */
-const EXPOSED_HEADERS = 'Content-Length, Content-Type, Content-Disposition';
+const EXPOSED_HEADERS = 'Content-Length, Content-Type, Content-Disposition, ETag';
 
 /**
  * How long a browser may cache a preflight. Ten minutes keeps a burst of

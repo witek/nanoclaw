@@ -6,13 +6,19 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **9**.
+Adapter source: `src/channels/web.ts`. Protocol version: **10**.
 
+> **New in protocol 10 — the agent's files.**
+> `/api/workspace` lists, reads, writes and deletes files in an agent group's
+> own directory: `instructions.prepend.md`, `memory/`, and whatever else the
+> agent keeps there. HTTP routes, not frames. See
+> [Workspace files](#workspace-files).
+>
 > **New in protocol 9 — the client can drive the host directly.**
 > A `control` frame runs any `ncl` command over the same socket, and `hello`
 > now carries a `capabilities` list of what those commands are. Nothing else
 > changed: every protocol-8 frame behaves exactly as it did, so a client that
-> ignores both additions keeps working. See [Control frames](#control-frames).
+> ignores either addition keeps working. See [Control frames](#control-frames).
 
 > **Breaking change in protocol 8 — the token moved out of the URL.**
 > `?token=<WEB_AUTH_TOKEN>` is no longer accepted anywhere: not on the upgrade,
@@ -106,15 +112,16 @@ is refused even with a valid token. A client that sends no `Origin` at all
 (curl, a native app) is governed by the token alone — a page cannot suppress the
 header, so this is not a way around the check.
 
-Three plain-HTTP routes exist alongside the socket. One is a pre-flight check,
+Plain-HTTP routes exist alongside the socket. One is a pre-flight check,
 useful for a health badge:
 
 ```
-GET /api/health → { "ok": true, "protocol": 9, "clients": 1, "conversations": 4 }
+GET /api/health → { "ok": true, "protocol": 10, "clients": 1, "conversations": 4 }
 ```
 
-The other two carry attachments — see [Files](#files) and
-[Sending files](#sending-files).
+The others carry attachments — see [Files](#files) and
+[Sending files](#sending-files) — and expose the agent's own directory, see
+[Workspace files](#workspace-files).
 
 ### Which origins the HTTP routes work from
 
@@ -184,7 +191,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 // hello
 {
   "type": "hello",
-  "protocol": 9,
+  "protocol": 10,
   "agents": [ { "id": "ag-1786727838061-xmi3e4", "name": "Nano" } ],
   "conversations": [
     {
@@ -515,6 +522,167 @@ the ack means "handed to the router", not "delivered to an agent". If replies
 never come and the logs say `MESSAGE DROPPED — unknown sender (strict policy)`,
 that is this.
 
+## Workspace files
+
+Every agent group has a directory of its own: `groups/<folder>/` on the host,
+mounted into the container at `/workspace/agent`. It is where the agent's
+behavior actually lives —
+
+| File | What it is |
+|---|---|
+| `instructions.prepend.md` | Standing instructions: role, persona, house rules. Composed into the agent's project document at every container spawn |
+| `memory/` | Durable facts, one Markdown concept per file. `index.md` and `system/definition.md` are injected into every fresh context |
+| everything else | The agent's working files — notes, scripts, scratch directories, whatever it has accumulated |
+
+— and the owner is expected to read and edit it. These routes are how a UI
+does that. They are ordinary HTTP with the usual bearer header:
+
+```
+GET    /api/workspace/list?group=<agentGroupId>&path=<relative>
+GET    /api/workspace/file?group=<agentGroupId>&path=<relative>
+PUT    /api/workspace/file?group=<agentGroupId>&path=<relative>
+DELETE /api/workspace/file?group=<agentGroupId>&path=<relative>
+```
+
+`group` is an `agentGroupId` from `hello.agents` (a conversation's
+`agentGroupId` is the one its own agent uses). `path` is relative to the
+workspace root, `/`-separated; empty means the root, a leading `/` is accepted
+and ignored, and `..` is refused outright.
+
+### Listing
+
+```jsonc
+// GET /api/workspace/list?group=ag-…&path=memory
+{
+  "ok": true,
+  "group": "ag-1786727838061-xmi3e4",
+  "folder": "nano",                    // the directory name under groups/, for display
+  "path": "memory",
+  "entries": [
+    { "name": "system", "path": "memory/system", "type": "dir", "modified": "2026-08-21T09:12:44.000Z", "writable": true },
+    { "name": "index.md", "path": "memory/index.md", "type": "file", "size": 812, "modified": "2026-08-21T10:02:19.000Z", "writable": true }
+  ]
+}
+```
+
+One level deep, directories first, then case-insensitive by name — the order a
+tree wants to render. It is deliberately not recursive: a workspace can hold a
+`node_modules/` with tens of thousands of files, and a lazily expanded tree
+never pays for what nobody opened.
+
+`type` is `file`, `dir`, `symlink` or `other`. **A symlink is reported, never
+followed** — every group has a `.claude-shared.md` pointing at a path that only
+exists inside the container — so reading or writing one is refused with `400`.
+
+### Reading
+
+`GET …/file` returns the raw bytes with `ETag`, `Content-Length`,
+`Content-Type` and `Cache-Control: no-store`. `HEAD` gives the headers alone.
+The `ETag` is a strong hash of the contents, and **you need it to save** — keep
+it with whatever you loaded into the editor.
+
+Everything comes back `Content-Disposition: attachment`, including Markdown:
+the workspace holds agent-authored HTML and scripts, and none of it is safe to
+render in place on your origin. Read the text and render it yourself.
+
+### Writing
+
+```
+PUT /api/workspace/file?group=ag-…&path=instructions.prepend.md
+Authorization: Bearer <token>
+If-Match: "<the etag you read>"
+
+You are Nano. …
+```
+
+```jsonc
+// 200 (or 201 when the file did not exist)
+{ "ok": true, "path": "instructions.prepend.md", "size": 431,
+  "modified": "2026-08-21T18:41:02.000Z", "etag": "\"9f86d081…\"", "created": false }
+```
+
+**A write must carry a precondition.** The three forms:
+
+| Header | Means | Fails with |
+|---|---|---|
+| `If-Match: "<etag>"` | Replace *that* version | `412` if the file changed or is gone |
+| `If-Match: *` | Replace whatever is there | `412` if the file does not exist |
+| `If-None-Match: *` | Create; must not exist | `412` if it already does |
+
+A `PUT` with none of them is refused with `428 Precondition Required` rather
+than clobbering. This is not ceremony: **the agent writes to this directory
+too**, continuously, and it is the normal case that `memory/index.md` changed
+while you had it open. A `412` means exactly that — re-read the file, reapply
+your edit, save again. Do not paper over it by retrying with `If-Match: *`
+unless the operator has seen both versions and chosen.
+
+Missing parent directories are created (`memory/people/witek.md` works on a
+fresh workspace). Writes land atomically through a temp file and a rename, so
+an agent reading the file at that moment sees the old bytes or the new ones,
+never half of each. The cap is **8 MB** per write; over it is `413`.
+
+### What you cannot write
+
+Four paths are read-only, and it is the same set the container itself mounts
+read-only over the group directory — what the operator may edit is exactly what
+the agent may edit:
+
+| Path | Why, and what to edit instead |
+|---|---|
+| `CLAUDE.md` | Composed fresh at every spawn from the shared base, skill fragments and `instructions.prepend.md` — edit that |
+| `.claude-fragments/` | Generated by the same composer |
+| `container.json` | Materialized from the database at every spawn — `ncl groups config update`, i.e. a `control` frame |
+| `plugins/` | Stamped plugin content, immutable at runtime |
+
+They appear in listings with `writable: false` and a `reason` string; a `PUT`
+or `DELETE` gets `403` carrying the same reason. Grey them out rather than
+letting the operator type into a file whose contents the next spawn discards.
+
+### Deleting
+
+`DELETE …/file` with the same precondition rules (`If-Match` required — `428`
+without it). Files only: a directory gets `400`. There is no recursive delete
+and no rename; a rename is a create plus a delete, and you should think of it
+that way.
+
+### When an edit takes effect
+
+Nothing here restarts anything, and the two files you will edit most differ:
+
+- **`instructions.prepend.md` is read at container spawn**, composed into the
+  project document. A running container keeps the instructions it started with.
+  To apply them now, restart the agent — which is a `control` frame away:
+  `{ "type": "control", "command": "groups-restart", "args": { "id": "ag-…", "message": "instructions updated" } }`.
+- **`memory/` is read live.** `index.md` and `system/definition.md` are
+  injected whenever the provider opens a fresh context (start, `/clear`,
+  after compaction); anything else the agent reads on demand, so an edit is
+  visible to its very next file read.
+
+Telling the operator which of the two they just did is the single most useful
+thing a workspace UI can add on top of these routes.
+
+### Workspace errors
+
+| Status | Cause |
+|---|---|
+| `400` | `invalid path` (`..`, NUL), not a directory / not a file, or a symlink in the way |
+| `401` | Missing or wrong token |
+| `403` | A read-only path — `error` says what to edit instead |
+| `404` | Unknown group, a group with no directory yet, or no such file |
+| `405` | Wrong method for the route |
+| `412` | Precondition failed — the file changed, or exists when it should not |
+| `413` | Write over the 8 MB cap |
+| `428` | `PUT`/`DELETE` with no precondition |
+
+### Who may do this
+
+The same answer as [control frames](#what-holds-this-up-and-what-it-assumes),
+and for the same reason: the token is the privilege. A caller holding
+`WEB_AUTH_TOKEN` can read and rewrite any agent group's instructions and
+memory. That is a real step up in blast radius from reading conversations —
+rewriting `instructions.prepend.md` is rewriting the agent — and it rests on
+the same assumption: one trusted operator, on loopback.
+
 ## Errors
 
 `error` frames carry a human-readable `error` string, and `conversationId` when
@@ -552,6 +720,7 @@ instead of an `error` frame:
 | `401` | any | Missing or wrong token — including a token sent as `?token=`, which protocol 8 ignores |
 | `401` | upgrade | A browser `Origin` outside the allowlist, even with a valid token |
 | `404` | `/api/files/...` | No such message id, filename, or the file was evicted |
+| `400`–`428` | `/api/workspace/...` | See [Workspace errors](#workspace-errors) |
 | `400` | `/api/uploads` | Missing `filename`, a filename the store refuses, or a zero-length body |
 | `413` | `/api/uploads` | Body over the 32 MB per-file cap |
 
@@ -582,6 +751,9 @@ Set in NanoClaw's `.env`; the adapter reads them at startup.
 | `WEB_AUTH_TOKEN` | generated | Shared token, presented as a header or subprotocol — never in a URL. Unset generates one into `data/web-auth-token`; it never disables auth |
 | `WEB_ALLOWED_ORIGINS` | loopback | Comma-separated origins allowed to read the `/api` routes in script; `*` echoes any. Replaces the loopback default |
 
+The workspace routes need no configuration of their own — they read and write
+`groups/<folder>/` directly, which is where NanoClaw already keeps them.
+
 Changing any of these needs a NanoClaw restart. New agent groups appear in
 `hello.agents` on the next reconnect — no restart needed.
 
@@ -593,6 +765,14 @@ curl -s http://127.0.0.1:8767/api/health
 # stage a file for sending — the uploadId goes on the next message frame
 curl -s --data-binary @report.pdf -H 'Authorization: Bearer <token>' \
   'http://127.0.0.1:8767/api/uploads?filename=report.pdf'
+
+# the agent's workspace: list it, read a file, edit it back
+AUTH='Authorization: Bearer <token>'
+BASE='http://127.0.0.1:8767/api/workspace'
+curl -s -H "$AUTH" "$BASE/list?group=<agentGroupId>&path="
+curl -si -H "$AUTH" "$BASE/file?group=<agentGroupId>&path=instructions.prepend.md"   # note the ETag
+curl -s -X PUT -H "$AUTH" -H 'If-Match: "<etag>"' --data-binary @instructions.md \
+  "$BASE/file?group=<agentGroupId>&path=instructions.prepend.md"
 ```
 
 For a full round trip, connect with any WebSocket client, wait for `hello`,
