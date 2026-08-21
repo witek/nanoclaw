@@ -1,6 +1,6 @@
 # Web channel: approval cards are delivered into a void
 
-**Status:** open
+**Status:** fixed (2026-08-22) — see Resolution
 **Created:** 2026-08-21
 **Area:** `src/channels/web.ts`, `src/modules/approvals/`, `docs/web-channel.md`
 
@@ -173,3 +173,64 @@ content and calls `adapter.deliver(platformId, threadId, { kind, content, files 
 non-text `chat-sdk` payload (`type: 'card'`, edits, reactions) is dropped by the
 same line for the same reason; approvals are just the case where the drop hangs
 something.
+
+## Resolution (2026-08-22)
+
+Fixed inside the web adapter only. Approvals already work on Telegram; the host
+side of that path — approver picking, authorization, handler dispatch, the
+reject-with-reason capture, `notifyApprovalResolved` — is correct and was left
+untouched. What was missing is that this adapter never knocked on the same
+door. `src/channels/web-approvals.ts` (new) + `src/channels/web.ts`.
+
+**Break 1 — `deliver()` no longer swallows.** An `ask_question` payload renders
+as an `approval` frame and returns the card id, so the caller gets a real
+platform message id instead of `undefined`. Anything else it cannot render — a
+`card` payload, an edit, a reaction — throws, and so does delivery to a
+conversation the adapter does not know (previously a `log.warn` and a silent
+`undefined`). A throw is what `requestApproval` already handles correctly: it
+drops the row and tells the agent the card could not be delivered. A hung agent
+became a refused one.
+
+**Break 2 — the click has a way back.** `approval-response` → the adapter's
+`setupConfig.onAction`, which is the same call the Chat SDK bridge makes on a
+Telegram tap. Everything downstream is unchanged and needed no changes.
+Answering a card that is already gone gets `approval-result { ok: false, code:
+"not-open" }` rather than silence, and `approval-settled` broadcasts to every
+socket when a card closes — driven by the host's own approval-resolved event,
+so a card answered from Telegram closes in the browser too.
+
+The agent's own `ask_user_question` cards were dropped by the identical line
+and are covered by the same frame (`kind: "question"`).
+
+Protocol 12, additive. Docs: [docs/web-channel.md](../docs/web-channel.md#cards).
+Tests: `src/channels/web-approvals.test.ts`.
+
+### Open questions, as answered
+
+1. **Which conversation does a card belong to?** Both ids travel — the frame
+   carries `conversationId` (where it was delivered, the approver's DM, as on
+   every other channel) and `originConversationId` (where the requesting agent
+   is talking, when that is a web conversation). The client decides which to
+   surface it in; that is a UI decision the host cannot make better.
+2. **Identity** — unresolved, as expected. Every answer is `web:default`, which
+   `isAuthorizedApprovalClick` passes as an owner. Ticket 002 §1 still owed.
+3. **A new frame pair, not an `approvals` write verb** — the pending set has to
+   be pushed and settled across clients regardless, so half of it was a frame
+   either way.
+4. **Age** — the frame carries `createdAt`; the client renders the difference.
+
+### What is still open
+
+- **A card raised before the host last restarted is not in `hello.approvals`.**
+  The `pending_approvals` row records an approver, not a delivery address, so
+  the adapter cannot tell which of the open rows were its own; it remembers the
+  ones it delivered in memory, and that memory dies with the process. The row
+  survives and is still answerable by id (`approvals-list` over a control frame
+  finds it), but it will not reappear in the tray on its own. The fix is
+  host-side: `requestApproval` should stamp `channel_type` / `platform_id` /
+  `platform_message_id` on the row it creates. `pending_questions` already
+  carries `channel_type`, which is why agent questions do survive a restart.
+- **No sweep for undeliverable cards.** A `cli_command` approval still carries
+  no `expires_at`, so a row whose delivery failed on some *other* channel can
+  still linger. On this channel the failure is now loud and the row is rolled
+  back at the source.

@@ -6,8 +6,16 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **11**.
+Adapter source: `src/channels/web.ts`. Protocol version: **12**.
 
+> **New in protocol 12 — approval cards.**
+> When the host needs a human decision — an agent asked to restart a container,
+> install a package, use a credential — it raises a card. Until now this
+> channel dropped them, so the agent waited on an answer nobody had been asked
+> for. They now arrive as `approval` frames, are answered with
+> `approval-response`, and close everywhere with `approval-settled`. The open
+> set comes back on `hello`. See [Cards](#cards).
+>
 > **New in protocol 11 — the agent's skills.**
 > The workspace routes take a `scope` parameter. `scope=skills` reads the
 > skills the group's container actually gets — the list, the files inside each
@@ -172,13 +180,16 @@ All frames are JSON text. Every frame that concerns a conversation carries
 
 | Frame | Payload | When |
 |---|---|---|
-| `hello` | `protocol`, `agents`, `conversations`, `capabilities` | Immediately on connect, and in reply to `list` |
+| `hello` | `protocol`, `agents`, `conversations`, `capabilities`, `approvals` | Immediately on connect, and in reply to `list` |
 | `conversation` | `conversation` | A conversation was created or retitled |
 | `ack` | `id`, `conversationId`, `timestamp` | Your message was accepted for routing |
 | `message` | `id`, `conversationId`, `role`, `text`, `timestamp`, `files?` | A turn in the conversation — `role` is `"user"` or `"agent"` |
 | `history` | `conversationId`, `turns`, `hasMore` | A page of transcript, oldest-first, in reply to `history`. Turns may carry `files` |
 | `control-result` | `id`, `ok`, `data`+`human?` or `error` | The result of one `control` frame — sent only to the socket that asked |
 | `typing` | `conversationId`, `active`, `status?` | The agent is working |
+| `approval` | `approvalId`, `kind`, `title`, `question`, `options`, … | A decision is wanted — see [Cards](#cards) |
+| `approval-result` | `approvalId`, `ok`, `error?` | Your `approval-response` was accepted, or refused — sent only to the socket that answered |
+| `approval-settled` | `approvalId`, `kind`, `outcome`, `value?`, `userId?` | That card is closed. Broadcast: it may have been answered elsewhere |
 | `error` | `error`, `conversationId?` | A frame was rejected |
 
 ### Client → server
@@ -191,6 +202,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `history` | `conversationId`, `beforeSeq?`, `limit?` | A page of transcript ending before `beforeSeq`. Omit `beforeSeq` for the most recent page. `limit` defaults to 100, capped at 500 |
 | `list` | — | Re-sends a `hello` frame |
 | `control` | `id`, `command`, `args?` | Runs an `ncl` command on the host — see [Control frames](#control-frames) |
+| `approval-response` | `approvalId`, `value` | Answers a card. `value` is one of the `options` values it carried |
 
 ### Shapes
 
@@ -198,7 +210,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 // hello
 {
   "type": "hello",
-  "protocol": 10,
+  "protocol": 12,
   "agents": [ { "id": "ag-1786727838061-xmi3e4", "name": "Nano" } ],
   "conversations": [
     {
@@ -212,7 +224,8 @@ All frames are JSON text. Every frame that concerns a conversation carries
   "capabilities": [
     { "name": "groups-list", "description": "List agent groups.", "resource": "groups", "access": "open" },
     { "name": "groups-restart", "description": "Restart an agent group's containers.", "resource": "groups", "access": "approval" }
-  ]
+  ],
+  "approvals": []   // cards still waiting for an answer — see Cards
 }
 ```
 
@@ -458,6 +471,85 @@ Two consequences worth designing around:
 - **Nothing prompts before a destructive command.** `roles-grant`,
   `groups-delete` and anything with `--rebuild` execute on arrival. If your UI
   exposes them, put the confirmation in the UI — the host will not.
+
+## Cards
+
+A **card** is a question the host needs a human to answer before something can
+proceed. Two kinds ride the same frame:
+
+- **`kind: "approval"`** — a privileged action is held pending an admin's
+  decision. An agent asked to restart a container, install a package, wire an
+  MCP server, or use a stored credential. Until it is answered the agent is
+  *waiting*, not refused.
+- **`kind: "question"`** — the agent's own `ask_user_question`. It wants a
+  choice; whatever options it named are the buttons.
+
+Cards are not chat. They are delivered to a conversation, but they do not
+appear in `history` and they are not turns — render them as a tray, a banner,
+or a pinned item, not as a bubble in the transcript.
+
+```jsonc
+// approval
+{
+  "type": "approval",
+  "approvalId": "appr-1787347496011-1n60t7",  // answer with this
+  "kind": "approval",
+  "conversationId": "c-1787314439298-6ihypc", // where it was delivered
+  "originConversationId": "c-1787314439298-6ihypc", // where the asking agent is talking, if anywhere here
+  "agentGroupId": "ag-1787314327538-fkaqwm",
+  "agentName": "Scout",
+  "action": "cli_command",                    // approvals only
+  "title": "CLI: groups-restart",
+  "question": "Agent \"Scout\" wants to run: `ncl groups-restart …`",
+  "options": [
+    { "label": "Approve", "value": "approve", "style": "primary" },
+    { "label": "Reject",  "value": "reject",  "style": "danger" },
+    { "label": "Reject with reason…", "value": "reject_with_reason" }
+  ],
+  "createdAt": "2026-08-21T21:24:56.012Z"     // cards can be old. Show the age
+}
+```
+
+**Two conversation ids, because they answer different questions.**
+`conversationId` is where the card was delivered — the approver's DM, which is
+how every other channel does it. `originConversationId` is where the agent that
+raised it is talking, and it is usually a different conversation (absent when
+that agent is not on this channel at all). Which one you surface it in is a UI
+decision the host deliberately does not make for you.
+
+Answer it:
+
+```jsonc
+{ "type": "approval-response", "approvalId": "appr-…", "value": "approve" }
+```
+
+- You get an `approval-result` back. `ok: true` means the click was dispatched;
+  `ok: false` with `error.code = "not-open"` means the card is gone — answered
+  from another tab, from Telegram, or expired. **Show that.** A card can be
+  answered from anywhere, so a stale button is normal, not an error state.
+- An `approval-settled` frame broadcasts to every socket when the card actually
+  closes, including when it was closed somewhere else entirely. Close it in the
+  UI on that frame, not on your own `approval-result`.
+- **"Reject with reason…"** needs nothing special from you. The host answers
+  that click by sending a prompt into the approver's conversation and treating
+  the next message there as the reason — an ordinary chat turn, typed into an
+  ordinary composer. (Answer within ~5 minutes or it finalizes as a plain
+  reject.)
+- **Never expect the secret.** A credential approval is *about* a credential
+  the operator has not seen. The card says what is being asked for and by
+  whom; the value never enters the browser.
+
+**On connect, `hello.approvals` carries the open set** — same frame shape,
+without the `type`-driven arrival. A card can sit unanswered for a week in a
+tab nobody had open, so build the tray from this array rather than from
+scrollback.
+
+One limit worth knowing: an approval raised *before the host last restarted*
+is not in `hello.approvals`. The pending row survives the restart, but the
+record of which channel its card went to does not (the row names an approver,
+not an address), so the adapter cannot claim it. Such a card is still
+answerable — `approvals-list` over a [control frame](#control-frames) finds it
+by id, and answering it is the same `approval-response`.
 
 ## The flow
 

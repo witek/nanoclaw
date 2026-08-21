@@ -25,10 +25,10 @@
  *
  * Self-registers on import.
  *
- * Wire protocol (JSON text frames, protocol version 11):
+ * Wire protocol (JSON text frames, protocol version 12):
  *
  *   server → client
- *     { type: 'hello',        protocol, agents, conversations, capabilities }
+ *     { type: 'hello',        protocol, agents, conversations, capabilities, approvals }
  *     { type: 'conversation', conversation }          created or retitled
  *     { type: 'ack',          id, conversationId, timestamp }
  *     { type: 'message',      id, conversationId, role, text, timestamp, files? }
@@ -36,7 +36,10 @@
  *     { type: 'typing',       conversationId, active, status? }
  *     { type: 'error',        error, conversationId? }
  *
- *     { type: 'control-result', id, ok, data?, human?, error? }
+ *     { type: 'control-result',   id, ok, data?, human?, error? }
+ *     { type: 'approval',         approvalId, kind, title, question, options, … }
+ *     { type: 'approval-result',  approvalId, ok, error? }
+ *     { type: 'approval-settled', approvalId, kind, outcome, value?, userId? }
  *
  *   client → server
  *     { type: 'new',     agentGroupId, title? }       mint a conversation
@@ -45,6 +48,14 @@
  *     { type: 'history', conversationId, beforeSeq?, limit? }  read the session DBs
  *     { type: 'list' }                                re-send agents + conversations
  *     { type: 'control', id, command, args? }         run an `ncl` command
+ *     { type: 'approval-response', approvalId, value }  answer a card
+ *
+ * Cards — approval holds and the agent's own questions — are the second thing
+ * this socket carries that is not chat. They render from an `approval` frame,
+ * answer with `approval-response`, and settle with a broadcast every client
+ * sees, because the same row can also be answered from Telegram or `ncl`. The
+ * open set comes back on `hello`: a card can outlive the tab it appeared in.
+ * See `web-approvals.ts`.
  *
  * `control` frames are the whole admin CLI over this socket — the adapter runs
  * in the host process, so it dispatches them directly instead of routing an
@@ -123,6 +134,15 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import {
+  cardFrameForDelivery,
+  lookupCard,
+  openCardFrames,
+  parseApprovalResponse,
+  rememberCard,
+  setSettleBroadcaster,
+  settleQuestion,
+} from './web-approvals.js';
 import { controlCapabilities, controlResultFrame, parseControlFrame, runControl } from './web-control.js';
 import { corsHeaders, handlePreflight, parseAllowedOrigins, resolveAllowedOrigin } from './web-cors.js';
 import { FILES_ROUTE, contentTypeFor, resolveStoredFile, storeOutboundFiles, type WebFileRef } from './web-files.js';
@@ -163,8 +183,13 @@ const HISTORY_LIMIT_MAX = 500;
  *  per feature.
  * 11 added `?scope=skills` to those routes — the read-only view of the skills
  *  the group's container gets. Additive; an old client sends no `scope` and
- *  keeps the workspace plane it had. */
-const PROTOCOL_VERSION = 11;
+ *  keeps the workspace plane it had.
+ * 12 added the card frames (`approval`, `approval-response`,
+ *  `approval-result`, `approval-settled`) and `hello.approvals`. Additive on
+ *  the wire, but a client that ignores them now leaves real approvals
+ *  unanswered where before the host dropped them — so the version is how it
+ *  knows to render them. */
+const PROTOCOL_VERSION = 12;
 
 /**
  * The subprotocol the server selects on a successful upgrade, and the prefix of
@@ -379,6 +404,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // registry. A UI must be able to render "restart" only when it will
       // succeed; probing by attempting the action is not a substitute.
       capabilities: controlCapabilities(),
+      // Cards still waiting for an answer, read from the DB on every connect.
+      // A client that has been away — or is new to the tab — gets the same
+      // set as one that watched them arrive.
+      approvals: openCardFrames(),
     };
   }
 
@@ -883,6 +912,49 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     );
   }
 
+  /**
+   * Answer a card.
+   *
+   * The click goes to `onAction`, which is the same door every other channel's
+   * buttons use — authorization, handler dispatch, reason capture and the
+   * agent notification all already live behind it, and none of them need to
+   * know a browser was involved. "Reject with reason…" therefore behaves
+   * exactly as it does on Telegram: the host prompts in the approver's DM and
+   * captures their next message, which here is an ordinary chat turn in an
+   * ordinary conversation.
+   *
+   * A card that is already gone gets a typed refusal rather than silence — it
+   * may have been answered from another tab, from Telegram, or by the sweep,
+   * and the client has to be able to say so.
+   */
+  function handleApprovalResponse(socket: WebSocket, frame: Record<string, unknown>): void {
+    const parsed = parseApprovalResponse(frame);
+    if ('error' in parsed) {
+      send(socket, { type: 'error', error: parsed.error });
+      return;
+    }
+    const kind = lookupCard(parsed.approvalId);
+    if (!kind) {
+      send(socket, {
+        type: 'approval-result',
+        approvalId: parsed.approvalId,
+        ok: false,
+        error: {
+          code: 'not-open',
+          message: 'that card is no longer open — it was answered, expired, or never existed',
+        },
+      });
+      return;
+    }
+
+    setupConfig?.onAction(parsed.approvalId, parsed.value, SENDER_ID);
+    send(socket, { type: 'approval-result', approvalId: parsed.approvalId, ok: true });
+    // Approvals settle from the host's own resolved event (it fires for a
+    // Telegram tap too); questions have no such event, so close them here.
+    if (kind === 'question') settleQuestion(parsed.approvalId, parsed.value);
+    log.info('Web card answered', { approvalId: parsed.approvalId, kind, value: parsed.value });
+  }
+
   function handleFrame(socket: WebSocket, raw: string): void {
     let frame: {
       type?: unknown;
@@ -896,6 +968,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       id?: unknown;
       command?: unknown;
       args?: unknown;
+      approvalId?: unknown;
+      value?: unknown;
     };
     try {
       frame = JSON.parse(raw) as typeof frame;
@@ -921,6 +995,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       send(socket, helloFrame());
     } else if (frame.type === 'control') {
       handleControl(socket, frame as Record<string, unknown>);
+    } else if (frame.type === 'approval-response') {
+      handleApprovalResponse(socket, frame as Record<string, unknown>);
     } else {
       send(socket, { type: 'error', error: `unknown frame type: ${String(frame.type)}` });
     }
@@ -935,6 +1011,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     async setup(config: ChannelSetup): Promise<void> {
       setupConfig = config;
       loadConversations();
+      // Cards resolved anywhere — another tab, Telegram, `ncl` — settle in
+      // every connected client. Cleared on teardown so a stopped adapter
+      // never holds a stale socket set.
+      setSettleBroadcaster((frame) => broadcast(frame));
       // `handleProtocols` is load-bearing, not decoration — see WS_SUBPROTOCOL.
       // Returning false sends no `Sec-WebSocket-Protocol` at all, which is
       // valid and what a non-browser client (offering none) already gets.
@@ -1038,6 +1118,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     },
 
     async teardown(): Promise<void> {
+      setSettleBroadcaster(null);
       if (uploadSweep) {
         clearInterval(uploadSweep);
         uploadSweep = null;
@@ -1058,13 +1139,40 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
 
     async deliver(platformId: string, _threadId: string | null, message: OutboundMessage): Promise<string | undefined> {
       if (!conversations.has(platformId)) {
-        log.warn('Web deliver called for an unknown conversation', { platformId });
-        return undefined;
+        // Throw, don't warn-and-return: a caller that hands us a conversation
+        // we cannot reach has to learn that its message went nowhere. The
+        // queue retries and then marks the row failed; `requestApproval`
+        // rolls its row back and tells the agent.
+        throw new Error(`web: no conversation ${platformId} — nothing was delivered`);
       }
+
+      // Cards first. They carry no `text`, which is exactly how they used to
+      // fall off the end of this function and be destroyed in silence.
+      const content = message.content;
+      if (isRecord(content) && content.type === 'ask_question') {
+        const card = cardFrameForDelivery(platformId, content);
+        if (!card) {
+          throw new Error(`web: unrenderable ask_question payload (id ${String(content.questionId ?? '')})`);
+        }
+        broadcast(card);
+        rememberCard(card);
+        log.info('Web card delivered', { approvalId: card.approvalId, kind: card.kind, conversationId: platformId });
+        return card.approvalId;
+      }
+
       const text = extractText(message.content);
       // A file with no caption is still a turn, so emptiness alone no longer
       // ends delivery — only a message carrying neither text nor files does.
-      if (!text && !message.files?.length) return undefined;
+      if (!text && !message.files?.length) {
+        // Nothing renderable, and nothing this adapter understands. Silence
+        // here is what tickets/007 was: an undeliverable payload reported as
+        // delivered. Whatever the payload is (`card`, an edit, a reaction),
+        // the caller gets told rather than the message getting dropped.
+        if (isRecord(content) && typeof content.type === 'string') {
+          throw new Error(`web: cannot render a '${content.type}' payload — nothing was delivered`);
+        }
+        return undefined;
+      }
 
       // Random suffix, not just the clock: this id is the file store's
       // directory name, and two replies within one millisecond would otherwise
@@ -1082,6 +1190,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       broadcast({ type: 'typing', conversationId: platformId, active: true, status });
     },
   };
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null;
 }
 
 function extractText(content: unknown): string {
