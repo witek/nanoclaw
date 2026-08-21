@@ -24,10 +24,16 @@
  *   host's own record of what it handed to this adapter. Nothing to re-derive,
  *   and `delivered.platform_message_id` is the very id the live frame carried,
  *   so a client can reconcile history against what it already rendered.
- * - **Operator turns** are `messages_in` rows this adapter minted. Rows
- *   carrying `echo` (cross-session-context fan-in) or `self` (the agent's own
- *   reply mirrored back as context) are context injected for the agent to
- *   read, not turns anybody typed here, and would render as duplicates.
+ * - **Operator turns** are `messages_in` rows this adapter minted. That is an
+ *   allowlist, matched on the address every routed row carries —
+ *   `channel_type = 'web'` and this conversation's `platform_id`. Selecting
+ *   `kind = 'chat'` and subtracting known exceptions would instead promote
+ *   anything else the host writes inbound (the `sys-…` notices it addresses to
+ *   the agent group) to a turn the operator never typed. Of the rows that do
+ *   carry this conversation's address, those with `echo` (cross-session-context
+ *   fan-in) or `self` (the agent's own reply mirrored back as context) are
+ *   context injected for the agent to read, not turns anybody typed here, and
+ *   would render as duplicates.
  *
  * Ordering is `seq`, the session-wide monotonic counter: the host writes even
  * values to `messages_in`, the container odd ones to `messages_out`, and both
@@ -155,11 +161,17 @@ export function readHistory(conversationId: string, opts: { beforeSeq?: number |
 
     const turns: HistoryTurn[] = [];
 
-    // Operator turns. `trigger` is deliberately not filtered on: a message can
-    // be context-only for the agent and still be something the operator typed.
+    // Operator turns, selected on the address this adapter stamps on every
+    // message it routes. Host-injected notices are `kind = 'chat'` too but are
+    // addressed to the agent group (`channel_type = 'agent'`), so the address
+    // is what separates what somebody typed here from what the host told the
+    // agent. `trigger` is deliberately not filtered on: a message can be
+    // context-only for the agent and still be something the operator typed.
     for (const row of inDb
-      .prepare("SELECT id, seq, timestamp, content FROM messages_in WHERE kind = 'chat' ORDER BY seq")
-      .all() as Array<{ id: string; seq: number; timestamp: string; content: string }>) {
+      .prepare(
+        "SELECT id, seq, timestamp, content FROM messages_in WHERE kind = 'chat' AND channel_type = 'web' AND platform_id = ? ORDER BY seq",
+      )
+      .all(conversationId) as Array<{ id: string; seq: number; timestamp: string; content: string }>) {
       let content: { echo?: unknown; self?: unknown; text?: unknown };
       try {
         content = JSON.parse(row.content) as typeof content;

@@ -49,19 +49,36 @@ function sessionPaths(): { inPath: string; outPath: string } {
   return { inPath: path.join(dir, 'inbound.db'), outPath: path.join(dir, 'outbound.db') };
 }
 
-/** Seed both session DBs. `inRows`/`outRows` are [seq, kind, content] tuples. */
+/**
+ * Seed both session DBs. `inRows`/`outRows` are [seq, kind, content] tuples;
+ * an inbound row may carry a fourth element overriding the address the router
+ * stamps on it, which defaults to this conversation's web address (that
+ * address is what marks a row as one the web adapter minted).
+ */
+type Addr = { id?: string; channel_type: string | null; platform_id: string | null };
+
 function seedSession(
-  inRows: Array<[number, string, unknown]>,
+  inRows: Array<[number, string, unknown] | [number, string, unknown, Addr]>,
   outRows: Array<[number, string, unknown]>,
   deliveredIds: Array<[string, string | null]> = [],
 ): void {
   const { inPath, outPath } = sessionPaths();
   const inDb = new Database(inPath);
   inDb.exec(INBOUND_SCHEMA);
-  for (const [seq, kind, content] of inRows) {
+  for (const [seq, kind, content, addr] of inRows) {
     inDb
-      .prepare('INSERT INTO messages_in (id, seq, kind, timestamp, content) VALUES (?, ?, ?, ?, ?)')
-      .run(`in-${seq}`, seq, kind, NOW, JSON.stringify(content));
+      .prepare(
+        'INSERT INTO messages_in (id, seq, kind, timestamp, platform_id, channel_type, content) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        addr?.id ?? `in-${seq}`,
+        seq,
+        kind,
+        NOW,
+        addr ? addr.platform_id : CONVO,
+        addr ? addr.channel_type : 'web',
+        JSON.stringify(content),
+      );
   }
   for (const [outId, platformId] of deliveredIds) {
     inDb
@@ -158,6 +175,27 @@ describe('readHistory', () => {
         [2, 'chat', { text: 'typed here', sender: 'Web', senderId: 'web:default' }],
         [4, 'chat', { text: 'from a sibling', sender: 'Web', senderId: 'web:default', echo: { surface: 'dm-thread' } }],
         [6, 'chat', { text: 'my own reply', sender: 'Nano', senderId: AG, self: true, echo: { surface: 'dm-thread' } }],
+      ],
+      [],
+    );
+
+    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['typed here']);
+  });
+
+  it('drops host-injected notices addressed to the agent, not to this conversation', () => {
+    // The `sys-…` rows NanoClaw writes into inbound.db to tell the agent
+    // something happened are `kind = 'chat'` and carry neither echo nor self,
+    // so only the address separates them from a turn the operator typed. The
+    // live stream never showed them — they never went through deliverMessage.
+    seedSession(
+      [
+        [2, 'chat', { text: 'typed here', sender: 'Web', senderId: 'web:default' }],
+        [
+          4,
+          'chat',
+          { text: 'Agent "ui-test-dummy" created.', sender: 'system', senderId: 'system' },
+          { id: 'sys-1787314327553-sut9ja', channel_type: 'agent', platform_id: AG },
+        ],
       ],
       [],
     );
