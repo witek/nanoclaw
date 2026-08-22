@@ -58,7 +58,7 @@ import Database from 'better-sqlite3';
 
 import { getMessagingGroupsByChannel } from '../db/messaging-groups.js';
 import { findSession } from '../db/sessions.js';
-import { inboundDbPath, outboundDbPath } from '../session-manager.js';
+import { inboundDbPath, outboundDbPath } from '../mailbox/sqlite/paths.js';
 import { log } from '../log.js';
 import { describeStoredFiles, type WebFileRef } from './web-files.js';
 
@@ -141,12 +141,15 @@ function openReadonly(path: string): Database.Database | null {
  * keeps the cursor durable: `seq` survives a host restart, which the epoch-ms
  * cursor of the old in-memory replay could not.
  */
-export function readHistory(conversationId: string, opts: { beforeSeq?: number | null; limit: number }): HistoryPage {
-  const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === conversationId);
+export async function readHistory(
+  conversationId: string,
+  opts: { beforeSeq?: number | null; limit: number },
+): Promise<HistoryPage> {
+  const mg = (await getMessagingGroupsByChannel('web')).find((m) => m.platform_id === conversationId);
   if (!mg) return EMPTY;
 
   // threads: false, session_mode 'shared' — a conversation has one session.
-  const session = findSession(mg.id, null);
+  const session = await findSession(mg.id, null);
   if (!session) return EMPTY; // created but never messaged: no session yet
 
   const inPath = inboundDbPath(session.agent_group_id, session.id);

@@ -17,7 +17,7 @@ import { createAgentGroup } from '../db/agent-groups.js';
 import { closeDb, initTestDb } from '../db/connection.js';
 import { createMessagingGroup } from '../db/messaging-groups.js';
 import { runMigrations } from '../db/migrations/index.js';
-import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../db/schema.js';
+import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from '../mailbox/sqlite/schema.js';
 import { createSession } from '../db/sessions.js';
 import { storeOutboundFiles } from './web-files.js';
 import { readHistory } from './web-history.js';
@@ -38,7 +38,7 @@ vi.mock('../config.js', async () => {
   return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-web-history/data' };
 });
 
-vi.mock('../session-manager.js', () => ({
+vi.mock('../mailbox/sqlite/paths.js', () => ({
   inboundDbPath: (ag: string, s: string) => path.join('/tmp/nanoclaw-test-web-history', ag, s, 'inbound.db'),
   outboundDbPath: (ag: string, s: string) => path.join('/tmp/nanoclaw-test-web-history', ag, s, 'outbound.db'),
 }));
@@ -99,12 +99,12 @@ function seedSession(
   outDb.close();
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
-  runMigrations(initTestDb());
-  createAgentGroup({ id: AG, name: 'Nano', folder: 'nano', agent_provider: null, created_at: NOW });
-  createMessagingGroup({
+  await runMigrations(await initTestDb());
+  await createAgentGroup({ id: AG, name: 'Nano', folder: 'nano', agent_provider: null, created_at: NOW });
+  await createMessagingGroup({
     id: 'mg-1',
     channel_type: 'web',
     platform_id: CONVO,
@@ -114,7 +114,7 @@ beforeEach(() => {
     unknown_sender_policy: 'strict',
     created_at: NOW,
   });
-  createSession({
+  await createSession({
     id: SESSION,
     agent_group_id: AG,
     messaging_group_id: 'mg-1',
@@ -127,13 +127,13 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  closeDb();
+afterEach(async () => {
+  await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
 
 describe('readHistory', () => {
-  it('interleaves both sides by seq, not by table', () => {
+  it('interleaves both sides by seq, not by table', async () => {
     seedSession(
       [
         [2, 'chat', { text: 'first question', sender: 'Web', senderId: 'web:default' }],
@@ -149,7 +149,7 @@ describe('readHistory', () => {
       ],
     );
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns.map((t) => [t.role, t.text])).toEqual([
       ['user', 'first question'],
@@ -159,17 +159,17 @@ describe('readHistory', () => {
     ]);
   });
 
-  it('reuses the id the live frame carried so a client can dedupe', () => {
+  it('reuses the id the live frame carried so a client can dedupe', async () => {
     seedSession([], [[3, 'chat', { text: 'hi' }]], [['out-3', 'web-out-1787139552093']]);
 
-    expect(readHistory(CONVO, { limit: 100 }).turns[0]).toMatchObject({
+    expect((await readHistory(CONVO, { limit: 100 })).turns[0]).toMatchObject({
       id: 'web-out-1787139552093',
       role: 'agent',
       seq: 3,
     });
   });
 
-  it('drops cross-session echoes and the agent self-echo — they are context, not turns', () => {
+  it('drops cross-session echoes and the agent self-echo — they are context, not turns', async () => {
     seedSession(
       [
         [2, 'chat', { text: 'typed here', sender: 'Web', senderId: 'web:default' }],
@@ -179,10 +179,10 @@ describe('readHistory', () => {
       [],
     );
 
-    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['typed here']);
+    expect((await readHistory(CONVO, { limit: 100 })).turns.map((t) => t.text)).toEqual(['typed here']);
   });
 
-  it('drops host-injected notices addressed to the agent, not to this conversation', () => {
+  it('drops host-injected notices addressed to the agent, not to this conversation', async () => {
     // The `sys-…` rows NanoClaw writes into inbound.db to tell the agent
     // something happened are `kind = 'chat'` and carry neither echo nor self,
     // so only the address separates them from a turn the operator typed. The
@@ -200,10 +200,10 @@ describe('readHistory', () => {
       [],
     );
 
-    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['typed here']);
+    expect((await readHistory(CONVO, { limit: 100 })).turns.map((t) => t.text)).toEqual(['typed here']);
   });
 
-  it('shows only outbound rows the host actually delivered', () => {
+  it('shows only outbound rows the host actually delivered', async () => {
     seedSession(
       [],
       [
@@ -213,10 +213,10 @@ describe('readHistory', () => {
       [['out-3', 'web-out-3']],
     );
 
-    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['delivered reply']);
+    expect((await readHistory(CONVO, { limit: 100 })).turns.map((t) => t.text)).toEqual(['delivered reply']);
   });
 
-  it('excludes machinery the live stream never showed either', () => {
+  it('excludes machinery the live stream never showed either', async () => {
     seedSession(
       [[2, 'system', { text: 'internal wake' }]],
       [
@@ -231,10 +231,10 @@ describe('readHistory', () => {
       ],
     );
 
-    expect(readHistory(CONVO, { limit: 100 }).turns.map((t) => t.text)).toEqual(['real reply']);
+    expect((await readHistory(CONVO, { limit: 100 })).turns.map((t) => t.text)).toEqual(['real reply']);
   });
 
-  it('pages backwards from beforeSeq and reports whether more remain', () => {
+  it('pages backwards from beforeSeq and reports whether more remain', async () => {
     seedSession(
       [
         [2, 'chat', { text: 'one' }],
@@ -244,56 +244,56 @@ describe('readHistory', () => {
       [],
     );
 
-    const latest = readHistory(CONVO, { limit: 2 });
+    const latest = await readHistory(CONVO, { limit: 2 });
     expect(latest.turns.map((t) => t.text)).toEqual(['two', 'three']);
     expect(latest.hasMore).toBe(true);
 
-    const older = readHistory(CONVO, { beforeSeq: latest.turns[0].seq, limit: 2 });
+    const older = await readHistory(CONVO, { beforeSeq: latest.turns[0].seq, limit: 2 });
     expect(older.turns.map((t) => t.text)).toEqual(['one']);
     expect(older.hasMore).toBe(false);
   });
 
-  it('rebuilds attachment refs from the delivered message id', () => {
+  it('rebuilds attachment refs from the delivered message id', async () => {
     // The store is keyed by platform_message_id, so history reconstructs the
     // very urls the live frame carried without recording them anywhere.
     storeOutboundFiles('web-out-1', [{ filename: 'chart.png', data: Buffer.from('png bytes') }]);
     seedSession([], [[3, 'chat', { text: 'here', files: ['chart.png'] }]], [['out-3', 'web-out-1']]);
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns).toHaveLength(1);
     expect(turns[0].files).toEqual([{ filename: 'chart.png', size: 9, url: '/api/files/web-out-1/chart.png' }]);
   });
 
-  it('keeps a caption-less attachment as a turn', () => {
+  it('keeps a caption-less attachment as a turn', async () => {
     storeOutboundFiles('web-out-1', [{ filename: 'notes.txt', data: Buffer.from('body') }]);
     seedSession([], [[3, 'chat', { text: '', files: ['notes.txt'] }]], [['out-3', 'web-out-1']]);
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns).toHaveLength(1);
     expect(turns[0]).toMatchObject({ role: 'agent', text: '' });
   });
 
-  it('drops a declared file whose bytes were never stored, keeping the text', () => {
+  it('drops a declared file whose bytes were never stored, keeping the text', async () => {
     // What rows delivered before the file store existed look like.
     seedSession([], [[3, 'chat', { text: 'here', files: ['gone.pdf'] }]], [['out-3', 'web-out-old']]);
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns).toHaveLength(1);
     expect(turns[0].text).toBe('here');
     expect(turns[0].files).toBeUndefined();
   });
 
-  it('still drops a row with neither text nor files', () => {
+  it('still drops a row with neither text nor files', async () => {
     seedSession([], [[3, 'chat', { other: 'payload' }]], [['out-3', 'web-out-1']]);
 
-    expect(readHistory(CONVO, { limit: 100 }).turns).toEqual([]);
+    expect((await readHistory(CONVO, { limit: 100 })).turns).toEqual([]);
   });
 
-  it('returns empty for a conversation that has no session yet', () => {
-    createMessagingGroup({
+  it('returns empty for a conversation that has no session yet', async () => {
+    await createMessagingGroup({
       id: 'mg-2',
       channel_type: 'web',
       platform_id: 'c-fresh',
@@ -304,10 +304,10 @@ describe('readHistory', () => {
       created_at: NOW,
     });
 
-    expect(readHistory('c-fresh', { limit: 100 })).toEqual({ turns: [], hasMore: false });
+    expect(await readHistory('c-fresh', { limit: 100 })).toEqual({ turns: [], hasMore: false });
   });
 
-  it('rebuilds attachment refs for an operator upload', () => {
+  it('rebuilds attachment refs for an operator upload', async () => {
     // The adapter copies a client upload into the same store under the
     // messages_in id, so scrollback reconstructs those urls the same way it
     // does for agent turns.
@@ -317,34 +317,34 @@ describe('readHistory', () => {
       [],
     );
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns).toHaveLength(1);
     expect(turns[0]).toMatchObject({ role: 'user', text: 'have a look' });
     expect(turns[0].files).toEqual([{ filename: 'report.pdf', size: 8, url: '/api/files/in-2/report.pdf' }]);
   });
 
-  it('keeps a caption-less operator upload as a turn', () => {
+  it('keeps a caption-less operator upload as a turn', async () => {
     storeOutboundFiles('in-2', [{ filename: 'photo.png', data: Buffer.from('PNG') }]);
     seedSession([[2, 'chat', { text: '', attachments: [{ name: 'photo.png' }] }]], []);
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns).toHaveLength(1);
     expect(turns[0]).toMatchObject({ role: 'user', text: '' });
   });
 
-  it('drops an operator attachment whose bytes are gone, keeping the text', () => {
+  it('drops an operator attachment whose bytes are gone, keeping the text', async () => {
     seedSession([[2, 'chat', { text: 'sent you a file', attachments: [{ name: 'gone.bin' }] }]], []);
 
-    const { turns } = readHistory(CONVO, { limit: 100 });
+    const { turns } = await readHistory(CONVO, { limit: 100 });
 
     expect(turns).toHaveLength(1);
     expect(turns[0].text).toBe('sent you a file');
     expect(turns[0].files).toBeUndefined();
   });
 
-  it('returns empty for an unknown conversation', () => {
-    expect(readHistory('c-nope', { limit: 100 })).toEqual({ turns: [], hasMore: false });
+  it('returns empty for an unknown conversation', async () => {
+    expect(await readHistory('c-nope', { limit: 100 })).toEqual({ turns: [], hasMore: false });
   });
 });

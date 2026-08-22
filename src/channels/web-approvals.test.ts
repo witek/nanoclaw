@@ -121,8 +121,8 @@ function approvalPayload(approvalId: string): Record<string, unknown> {
 }
 
 /** Seed the pending_approvals row `requestApproval` writes before delivering. */
-function seedApproval(approvalId: string, sessionId: string | null): void {
-  createPendingApproval({
+async function seedApproval(approvalId: string, sessionId: string | null): Promise<void> {
+  await createPendingApproval({
     approval_id: approvalId,
     session_id: sessionId,
     request_id: approvalId,
@@ -141,8 +141,8 @@ describe('web channel cards', () => {
   let setup: ChannelSetup;
 
   beforeEach(async () => {
-    runMigrations(initTestDb());
-    createAgentGroup({
+    await runMigrations(await initTestDb());
+    await createAgentGroup({
       id: 'ag-nano',
       name: 'Nano',
       folder: 'nano',
@@ -157,7 +157,7 @@ describe('web channel cards', () => {
 
   afterEach(async () => {
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 
@@ -172,9 +172,9 @@ describe('web channel cards', () => {
   }
 
   /** A session in the given conversation, as the requesting agent's. */
-  function seedSession(sessionId: string, conversationId: string): void {
-    const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === conversationId)!;
-    createSession({
+  async function seedSession(sessionId: string, conversationId: string): Promise<void> {
+    const mg = (await getMessagingGroupsByChannel('web')).find((m) => m.platform_id === conversationId)!;
+    await createSession({
       id: sessionId,
       agent_group_id: 'ag-nano',
       messaging_group_id: mg.id,
@@ -189,8 +189,8 @@ describe('web channel cards', () => {
 
   it('renders an approval card instead of dropping it', async () => {
     const { client, id } = await conversation();
-    seedSession('sess-1', id);
-    seedApproval('appr-1', 'sess-1');
+    await seedSession('sess-1', id);
+    await seedApproval('appr-1', 'sess-1');
 
     const messageId = await adapter.deliver(id, null, { kind: 'chat-sdk', content: approvalPayload('appr-1') });
 
@@ -221,8 +221,8 @@ describe('web channel cards', () => {
 
   it('sends a click through onAction, exactly as a Telegram tap arrives', async () => {
     const { client, id } = await conversation();
-    seedSession('sess-1', id);
-    seedApproval('appr-1', 'sess-1');
+    await seedSession('sess-1', id);
+    await seedApproval('appr-1', 'sess-1');
     await adapter.deliver(id, null, { kind: 'chat-sdk', content: approvalPayload('appr-1') });
     await client.next(); // the card
 
@@ -235,13 +235,13 @@ describe('web channel cards', () => {
 
   it('refuses an answer to a card that is no longer open', async () => {
     const { client, id } = await conversation();
-    seedSession('sess-1', id);
-    seedApproval('appr-1', 'sess-1');
+    await seedSession('sess-1', id);
+    await seedApproval('appr-1', 'sess-1');
     await adapter.deliver(id, null, { kind: 'chat-sdk', content: approvalPayload('appr-1') });
     await client.next(); // the card
 
     // Answered from somewhere else — another tab, Telegram, the sweep.
-    deletePendingApproval('appr-1');
+    await deletePendingApproval('appr-1');
     client.socket.send(JSON.stringify({ type: 'approval-response', approvalId: 'appr-1', value: 'approve' }));
 
     const res = await client.next();
@@ -253,8 +253,8 @@ describe('web channel cards', () => {
 
   it('re-offers open cards on connect', async () => {
     const { client, id } = await conversation();
-    seedSession('sess-1', id);
-    seedApproval('appr-1', 'sess-1');
+    await seedSession('sess-1', id);
+    await seedApproval('appr-1', 'sess-1');
     await adapter.deliver(id, null, { kind: 'chat-sdk', content: approvalPayload('appr-1') });
     await client.next(); // the card
 
@@ -269,14 +269,14 @@ describe('web channel cards', () => {
 
   it('drops a card from the open set once it is resolved anywhere', async () => {
     const { client, id } = await conversation();
-    seedSession('sess-1', id);
-    seedApproval('appr-1', 'sess-1');
+    await seedSession('sess-1', id);
+    await seedApproval('appr-1', 'sess-1');
     await adapter.deliver(id, null, { kind: 'chat-sdk', content: approvalPayload('appr-1') });
     await client.next(); // the card
 
     // The host's own resolution event — this is what a Telegram tap produces.
-    const approval = getPendingApproval('appr-1')!;
-    deletePendingApproval('appr-1');
+    const approval = (await getPendingApproval('appr-1'))!;
+    await deletePendingApproval('appr-1');
     await notifyApprovalResolved({
       approval,
       session: {
@@ -312,8 +312,8 @@ describe('web channel cards', () => {
 
   it('renders the agent’s own question as a card too', async () => {
     const { client, id } = await conversation();
-    seedSession('sess-1', id);
-    createPendingQuestion({
+    await seedSession('sess-1', id);
+    await createPendingQuestion({
       question_id: 'q-1',
       session_id: 'sess-1',
       message_out_id: 'out-1',

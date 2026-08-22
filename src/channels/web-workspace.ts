@@ -208,10 +208,10 @@ export interface WorkspacePrecondition {
  * spawned (or its folder was moved by hand), and inventing an empty tree for
  * it would invite a write that lands somewhere the container never mounts.
  */
-export function resolveWorkspaceRoot(
+export async function resolveWorkspaceRoot(
   agentGroupId: string,
-): { ok: true; root: string; folder: string } | WorkspaceFailure {
-  const group = agentGroupId ? getAgentGroup(agentGroupId) : undefined;
+): Promise<{ ok: true; root: string; folder: string } | WorkspaceFailure> {
+  const group = agentGroupId ? await getAgentGroup(agentGroupId) : undefined;
   if (!group) return { ok: false, status: 404, error: 'unknown agent group' };
 
   const root = path.resolve(GROUPS_DIR, group.folder);
@@ -341,8 +341,11 @@ function entryType(stat: fs.Stats): WorkspaceEntry['type'] {
  * expands lazily never pays for what nobody opened. Directories sort first,
  * then case-insensitively by name — the order a file tree wants to render.
  */
-export function listWorkspace(agentGroupId: string, rawPath: string): WorkspaceListing | WorkspaceFailure {
-  const rootResult = resolveWorkspaceRoot(agentGroupId);
+export async function listWorkspace(
+  agentGroupId: string,
+  rawPath: string,
+): Promise<WorkspaceListing | WorkspaceFailure> {
+  const rootResult = await resolveWorkspaceRoot(agentGroupId);
   if (!rootResult.ok) return rootResult;
 
   const rel = normalizeWorkspacePath(rawPath);
@@ -427,8 +430,11 @@ function sortEntries(entries: WorkspaceEntry[]): WorkspaceEntry[] {
  * holding a second copy — this is the path an image or a PDF in the workspace
  * takes, not only a Markdown file.
  */
-export function readWorkspaceFile(agentGroupId: string, rawPath: string): WorkspaceFileRead | WorkspaceFailure {
-  const rootResult = resolveWorkspaceRoot(agentGroupId);
+export async function readWorkspaceFile(
+  agentGroupId: string,
+  rawPath: string,
+): Promise<WorkspaceFileRead | WorkspaceFailure> {
+  const rootResult = await resolveWorkspaceRoot(agentGroupId);
   if (!rootResult.ok) return rootResult;
 
   const rel = normalizeWorkspacePath(rawPath);
@@ -489,13 +495,13 @@ function readRegularFile(abs: string): { buffer: Buffer; stat: fs.Stats } | Work
  * the new ones. Writing in place would let it read a truncated file and then
  * "repair" what it found — the worst available outcome for a memory store.
  */
-export function writeWorkspaceFile(
+export async function writeWorkspaceFile(
   agentGroupId: string,
   rawPath: string,
   body: Buffer,
   pre: WorkspacePrecondition,
-): WorkspaceWriteResult | WorkspaceFailure {
-  const rootResult = resolveWorkspaceRoot(agentGroupId);
+): Promise<WorkspaceWriteResult | WorkspaceFailure> {
+  const rootResult = await resolveWorkspaceRoot(agentGroupId);
   if (!rootResult.ok) return rootResult;
 
   const rel = normalizeWorkspacePath(rawPath);
@@ -563,12 +569,12 @@ export function writeWorkspaceFile(
  * operation in this module whose blast radius is unbounded, and nothing about
  * editing an agent's instructions or memory needs it.
  */
-export function deleteWorkspaceFile(
+export async function deleteWorkspaceFile(
   agentGroupId: string,
   rawPath: string,
   pre: WorkspacePrecondition,
-): WorkspaceDeleteResult | WorkspaceFailure {
-  const rootResult = resolveWorkspaceRoot(agentGroupId);
+): Promise<WorkspaceDeleteResult | WorkspaceFailure> {
+  const rootResult = await resolveWorkspaceRoot(agentGroupId);
   if (!rootResult.ok) return rootResult;
 
   const rel = normalizeWorkspacePath(rawPath);
@@ -781,8 +787,8 @@ function readSkillDescription(dir: string): string | undefined {
 }
 
 /** The group's folder name, or a `404` — the skills plane's group check. */
-function skillsGroupFolder(agentGroupId: string): { ok: true; folder: string } | WorkspaceFailure {
-  const group = agentGroupId ? getAgentGroup(agentGroupId) : undefined;
+async function skillsGroupFolder(agentGroupId: string): Promise<{ ok: true; folder: string } | WorkspaceFailure> {
+  const group = agentGroupId ? await getAgentGroup(agentGroupId) : undefined;
   if (!group) return { ok: false, status: 404, error: 'unknown agent group' };
   return { ok: true, folder: group.folder };
 }
@@ -809,8 +815,11 @@ function resolveSkillPath(
  * and its `SKILL.md` description. Below that it is an ordinary directory
  * listing rooted at the skill.
  */
-export function listSkills(agentGroupId: string, rawPath: string): WorkspaceListing | WorkspaceFailure {
-  const group = skillsGroupFolder(agentGroupId);
+export async function listSkills(
+  agentGroupId: string,
+  rawPath: string,
+): Promise<WorkspaceListing | WorkspaceFailure> {
+  const group = await skillsGroupFolder(agentGroupId);
   if (!group.ok) return group;
 
   const rel = normalizeWorkspacePath(rawPath);
@@ -860,8 +869,11 @@ export function listSkills(agentGroupId: string, rawPath: string): WorkspaceList
 }
 
 /** Stat one file inside a skill and compute its ETag. Read-only throughout. */
-export function readSkillFile(agentGroupId: string, rawPath: string): WorkspaceFileRead | WorkspaceFailure {
-  const group = skillsGroupFolder(agentGroupId);
+export async function readSkillFile(
+  agentGroupId: string,
+  rawPath: string,
+): Promise<WorkspaceFileRead | WorkspaceFailure> {
+  const group = await skillsGroupFolder(agentGroupId);
   if (!group.ok) return group;
 
   const rel = normalizeWorkspacePath(rawPath);

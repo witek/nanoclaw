@@ -98,14 +98,14 @@ function toOptions(options: NormalizedOption[]): WebCardOption[] {
 }
 
 /** Agent + origin conversation for a card, resolved through its session. */
-function sessionContext(
+async function sessionContext(
   sessionId: string | null,
-): Pick<WebCardFrame, 'agentGroupId' | 'agentName' | 'originConversationId'> {
+): Promise<Pick<WebCardFrame, 'agentGroupId' | 'agentName' | 'originConversationId'>> {
   if (!sessionId) return {};
-  const session = getSession(sessionId);
+  const session = await getSession(sessionId);
   if (!session) return {};
-  const agent = getAgentGroup(session.agent_group_id);
-  const mg = session.messaging_group_id ? getMessagingGroup(session.messaging_group_id) : undefined;
+  const agent = await getAgentGroup(session.agent_group_id);
+  const mg = session.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
   return {
     agentGroupId: session.agent_group_id,
     ...(agent ? { agentName: agent.name } : {}),
@@ -113,13 +113,13 @@ function sessionContext(
   };
 }
 
-function frameFromApproval(row: PendingApproval, conversationId: string): WebCardFrame {
+async function frameFromApproval(row: PendingApproval, conversationId: string): Promise<WebCardFrame> {
   return {
     type: 'approval',
     approvalId: row.approval_id,
     kind: 'approval',
     conversationId,
-    ...sessionContext(row.session_id),
+    ...(await sessionContext(row.session_id)),
     action: row.action,
     title: row.title,
     question: row.question,
@@ -138,13 +138,13 @@ function frameFromApproval(row: PendingApproval, conversationId: string): WebCar
  * means giving the row a `question` column, which is host-side work outside
  * this adapter.
  */
-function frameFromQuestion(row: PendingQuestion, conversationId: string, question = ''): WebCardFrame {
+async function frameFromQuestion(row: PendingQuestion, conversationId: string, question = ''): Promise<WebCardFrame> {
   return {
     type: 'approval',
     approvalId: row.question_id,
     kind: 'question',
     conversationId,
-    ...sessionContext(row.session_id),
+    ...(await sessionContext(row.session_id)),
     title: row.title,
     question,
     options: toOptions(row.options),
@@ -161,15 +161,19 @@ function frameFromQuestion(row: PendingQuestion, conversationId: string, questio
  * `ask_question` that persisted nowhere (no interactive module installed)
  * still has to reach the operator rather than be dropped for lack of a row.
  */
-export function cardFrameForDelivery(conversationId: string, content: Record<string, unknown>): WebCardFrame | null {
+export async function cardFrameForDelivery(
+  conversationId: string,
+  content: Record<string, unknown>,
+): Promise<WebCardFrame | null> {
   const approvalId = typeof content.questionId === 'string' ? content.questionId : '';
   if (!approvalId) return null;
 
-  const approval = hasTable(getDb(), 'pending_approvals') ? getPendingApproval(approvalId) : undefined;
+  const db = getDb();
+  const approval = (await hasTable(db, 'pending_approvals')) ? await getPendingApproval(approvalId) : undefined;
   if (approval) return frameFromApproval(approval, conversationId);
 
   const body = typeof content.question === 'string' ? content.question : '';
-  const question = hasTable(getDb(), 'pending_questions') ? getPendingQuestion(approvalId) : undefined;
+  const question = (await hasTable(db, 'pending_questions')) ? await getPendingQuestion(approvalId) : undefined;
   if (question) return frameFromQuestion(question, conversationId, body);
 
   const title = typeof content.title === 'string' ? content.title : '';
@@ -211,19 +215,21 @@ export function rememberCard(frame: WebCardFrame): void {
 }
 
 /** Is this card still open, and which table holds it? */
-export function lookupCard(approvalId: string): 'approval' | 'question' | null {
+export async function lookupCard(approvalId: string): Promise<'approval' | 'question' | null> {
   const db = getDb();
-  if (hasTable(db, 'pending_approvals') && getPendingApproval(approvalId)) return 'approval';
-  if (hasTable(db, 'pending_questions') && getPendingQuestion(approvalId)) return 'question';
+  if ((await hasTable(db, 'pending_approvals')) && (await getPendingApproval(approvalId))) return 'approval';
+  if ((await hasTable(db, 'pending_questions')) && (await getPendingQuestion(approvalId))) return 'question';
   return null;
 }
 
 /** Open question cards addressed to this channel. Read here rather than in
  *  db/sessions.ts so the whole card surface stays inside the adapter. */
-function pendingQuestionsForChannel(): PendingQuestion[] {
-  const rows = getDb()
-    .prepare('SELECT * FROM pending_questions WHERE channel_type = ? ORDER BY created_at')
-    .all(CHANNEL) as Array<Omit<PendingQuestion, 'options'> & { options_json: string }>;
+async function pendingQuestionsForChannel(): Promise<PendingQuestion[]> {
+  const db = getDb();
+  const rows = (await db.all(
+    'SELECT * FROM pending_questions WHERE channel_type = ? ORDER BY created_at',
+    CHANNEL,
+  )) as Array<Omit<PendingQuestion, 'options'> & { options_json: string }>;
   return rows.map(({ options_json, ...rest }) => ({ ...rest, options: JSON.parse(options_json) }));
 }
 
@@ -233,20 +239,23 @@ function pendingQuestionsForChannel(): PendingQuestion[] {
  * from the in-memory set as we pass: the DB is the authority on what is still
  * open, this map only remembers where things were sent.
  */
-export function openCardFrames(): WebCardFrame[] {
+export async function openCardFrames(): Promise<WebCardFrame[]> {
   const frames = new Map<string, WebCardFrame>();
 
   for (const [id, frame] of deliveredCards) {
-    if (!lookupCard(id)) {
+    if (!(await lookupCard(id))) {
       deliveredCards.delete(id);
       continue;
     }
     frames.set(id, frame);
   }
 
-  if (hasTable(getDb(), 'pending_questions')) {
-    for (const row of pendingQuestionsForChannel()) {
-      if (!frames.has(row.question_id)) frames.set(row.question_id, frameFromQuestion(row, row.platform_id ?? ''));
+  const db = getDb();
+  if (await hasTable(db, 'pending_questions')) {
+    for (const row of await pendingQuestionsForChannel()) {
+      if (!frames.has(row.question_id)) {
+        frames.set(row.question_id, await frameFromQuestion(row, row.platform_id ?? ''));
+      }
     }
   }
 

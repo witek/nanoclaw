@@ -129,8 +129,8 @@ function connect(
 }
 
 /** Seed an agent group the conversation can be wired to. */
-function seedAgent(id: string, name: string): void {
-  createAgentGroup({
+async function seedAgent(id: string, name: string): Promise<void> {
+  await createAgentGroup({
     id,
     name,
     folder: name.toLowerCase(),
@@ -166,9 +166,9 @@ describe('web channel adapter', () => {
   let setup: ChannelSetup;
 
   beforeEach(async () => {
-    runMigrations(initTestDb());
-    seedAgent('ag-nano', 'Nano');
-    seedAgent('ag-scout', 'Scout');
+    await runMigrations(await initTestDb());
+    await seedAgent('ag-nano', 'Nano');
+    await seedAgent('ag-scout', 'Scout');
     port = await getFreePort();
     adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
     setup = makeSetup();
@@ -177,7 +177,7 @@ describe('web channel adapter', () => {
 
   afterEach(async () => {
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 
@@ -197,9 +197,9 @@ describe('web channel adapter', () => {
     const { client } = await connected(port);
     const id = await newConversation(client, 'ag-nano', 'Deploy notes');
 
-    const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === id);
+    const mg = (await getMessagingGroupsByChannel('web')).find((m) => m.platform_id === id);
     expect(mg).toMatchObject({ channel_type: 'web', name: 'Deploy notes', is_group: 0 });
-    expect(getMessagingGroupAgents(mg!.id)[0]).toMatchObject({
+    expect((await getMessagingGroupAgents(mg!.id))[0]).toMatchObject({
       agent_group_id: 'ag-nano',
       engage_mode: 'pattern',
     });
@@ -211,12 +211,12 @@ describe('web channel adapter', () => {
     const toNano = await newConversation(client, 'ag-nano', 'Ask Nano');
     const toScout = await newConversation(client, 'ag-scout', 'Ask Scout');
 
-    const wiringFor = (platformId: string) => {
-      const mg = getMessagingGroupsByChannel('web').find((m) => m.platform_id === platformId)!;
-      return getMessagingGroupAgents(mg.id)[0].agent_group_id;
+    const wiringFor = async (platformId: string) => {
+      const mg = (await getMessagingGroupsByChannel('web')).find((m) => m.platform_id === platformId)!;
+      return (await getMessagingGroupAgents(mg.id))[0].agent_group_id;
     };
-    expect(wiringFor(toNano)).toBe('ag-nano');
-    expect(wiringFor(toScout)).toBe('ag-scout');
+    expect(await wiringFor(toNano)).toBe('ag-nano');
+    expect(await wiringFor(toScout)).toBe('ag-scout');
     client.socket.close();
   });
 
@@ -236,7 +236,7 @@ describe('web channel adapter', () => {
     client.socket.send(JSON.stringify({ type: 'new', agentGroupId: 'ag-nope' }));
 
     expect(await client.next()).toMatchObject({ type: 'error' });
-    expect(getMessagingGroupsByChannel('web')).toEqual([]);
+    expect(await getMessagingGroupsByChannel('web')).toEqual([]);
     client.socket.close();
   });
 
@@ -448,7 +448,7 @@ describe('web channel adapter', () => {
     client.socket.send(JSON.stringify({ type: 'rename', conversationId: id, title: 'Renamed' }));
 
     expect(await client.next()).toMatchObject({ type: 'conversation', conversation: { id, title: 'Renamed' } });
-    expect(getMessagingGroupsByChannel('web').find((m) => m.platform_id === id)?.name).toBe('Renamed');
+    expect((await getMessagingGroupsByChannel('web')).find((m) => m.platform_id === id)?.name).toBe('Renamed');
     client.socket.close();
   });
 
@@ -459,9 +459,9 @@ describe('web channel adapter', () => {
 });
 
 describe('web channel conversation registry', () => {
-  beforeEach(() => {
-    runMigrations(initTestDb());
-    seedAgent('ag-nano', 'Nano');
+  beforeEach(async () => {
+    await runMigrations(await initTestDb());
+    await seedAgent('ag-nano', 'Nano');
   });
 
   afterEach(() => closeDb());
@@ -490,8 +490,8 @@ describe('web channel conversation registry', () => {
 });
 
 describe('web channel adapter auth', () => {
-  beforeEach(() => {
-    runMigrations(initTestDb());
+  beforeEach(async () => {
+    await runMigrations(await initTestDb());
   });
 
   afterEach(() => closeDb());
@@ -573,7 +573,7 @@ describe('web channel adapter auth', () => {
     const port = await getFreePort();
     const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
-    seedAgent('ag-nano', 'Nano');
+    await seedAgent('ag-nano', 'Nano');
 
     const client = connect(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue('secret')}`]);
     await client.open;
@@ -607,12 +607,12 @@ describe('web channel auth token resolution', () => {
 
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  it('prefers what the operator configured and writes nothing', () => {
+  it('prefers what the operator configured and writes nothing', async () => {
     expect(resolveAuthToken('configured', tokenPath)).toBe('configured');
     expect(fs.existsSync(tokenPath)).toBe(false);
   });
 
-  it('mints a token when none is configured, 0600, and reuses it after', () => {
+  it('mints a token when none is configured, 0600, and reuses it after', async () => {
     const minted = resolveAuthToken(null, tokenPath);
     expect(minted.length).toBeGreaterThanOrEqual(32);
     expect(fs.statSync(tokenPath).mode & 0o777).toBe(0o600);
@@ -620,7 +620,7 @@ describe('web channel auth token resolution', () => {
     expect(resolveAuthToken(null, tokenPath)).toBe(minted);
   });
 
-  it('re-mints when the stored file is empty rather than opening the port', () => {
+  it('re-mints when the stored file is empty rather than opening the port', async () => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(tokenPath, '   \n');
     const minted = resolveAuthToken(null, tokenPath);
@@ -671,8 +671,8 @@ describe('web channel client uploads', () => {
   let setup: ChannelSetup;
 
   beforeEach(async () => {
-    runMigrations(initTestDb());
-    seedAgent('ag-nano', 'Nano');
+    await runMigrations(await initTestDb());
+    await seedAgent('ag-nano', 'Nano');
     port = await getFreePort();
     adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
     setup = makeSetup();
@@ -681,7 +681,7 @@ describe('web channel client uploads', () => {
 
   afterEach(async () => {
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 
@@ -837,8 +837,8 @@ describe('web channel client uploads', () => {
 
 describe('web channel upload auth', () => {
   it('requires the token to upload', async () => {
-    runMigrations(initTestDb());
-    seedAgent('ag-nano', 'Nano');
+    await runMigrations(await initTestDb());
+    await seedAgent('ag-nano', 'Nano');
     const port = await getFreePort();
     const adapter = createWebAdapter({ port, authToken: 'secret' });
     await adapter.setup(makeSetup());
@@ -851,7 +851,7 @@ describe('web channel upload auth', () => {
     expect(ok.status).toBe(200);
 
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 });

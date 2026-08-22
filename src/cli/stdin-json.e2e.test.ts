@@ -109,6 +109,9 @@ function runCli(
   const child = spawn(
     process.execPath,
     [
+      // See stdin-json.test.ts: keep the loader's deprecation warning off the
+      // child's stderr, which these assertions require to be empty.
+      '--no-deprecation',
       '--import',
       import.meta.resolve('tsx'),
       clientPath,

@@ -102,8 +102,8 @@ function seedWorkspace(folder: string): string {
   return dir;
 }
 
-function seedAgent(id: string, name: string, folder: string): void {
-  createAgentGroup({
+async function seedAgent(id: string, name: string, folder: string): Promise<void> {
+  await createAgentGroup({
     id,
     name,
     folder,
@@ -148,8 +148,8 @@ describe('web channel workspace routes', () => {
   beforeEach(async () => {
     fs.rmSync(TEST_ROOT, { recursive: true, force: true });
     fs.mkdirSync(TEST_GROUPS_DIR, { recursive: true });
-    runMigrations(initTestDb());
-    seedAgent('ag-nano', 'Nano', 'nano');
+    await runMigrations(await initTestDb());
+    await seedAgent('ag-nano', 'Nano', 'nano');
     groupDir = seedWorkspace('nano');
     port = await getFreePort();
     adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
@@ -158,7 +158,7 @@ describe('web channel workspace routes', () => {
 
   afterEach(async () => {
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_ROOT, { recursive: true, force: true });
   });
 
@@ -208,7 +208,7 @@ describe('web channel workspace routes', () => {
 
     it('404s an unknown group and a group with no directory', async () => {
       expect((await request(port, 'GET', `/api/workspace/list${q('ag-nope', '')}`)).status).toBe(404);
-      seedAgent('ag-ghost', 'Ghost', 'ghost');
+      await seedAgent('ag-ghost', 'Ghost', 'ghost');
       const res = await request(port, 'GET', `/api/workspace/list${q('ag-ghost', '')}`);
       expect(res.status).toBe(404);
       expect(String(jsonOf(res).error)).toContain('no workspace');
@@ -447,7 +447,7 @@ describe('web channel workspace routes', () => {
   });
 
   describe('the skills scope', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
       seedSharedSkill('welcome', 'description: Greet a new operator.\n');
       seedSharedSkill('agent-browser', 'description: Drive a real browser.\n');
       seedSkillStore('ag-nano', ['welcome', 'agent-browser'], ['house-style']);
@@ -491,7 +491,7 @@ describe('web channel workspace routes', () => {
     });
 
     it('lists nothing for a group that has never spawned', async () => {
-      seedAgent('ag-fresh', 'Fresh', 'fresh');
+      await seedAgent('ag-fresh', 'Fresh', 'fresh');
       const res = await request(port, 'GET', `/api/workspace/list${qs('ag-fresh', '')}`);
       expect(res.status).toBe(200);
       expect((jsonOf(res) as { entries: unknown[] }).entries).toEqual([]);

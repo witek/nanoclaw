@@ -281,12 +281,12 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
   const conversations = new Map<string, Conversation>();
 
   /** Rebuild the mirror from the DB — messaging_groups + their wiring. */
-  function loadConversations(): void {
+  async function loadConversations(): Promise<void> {
     conversations.clear();
-    for (const mg of getMessagingGroupsByChannel(CHANNEL)) {
-      const wiring = getMessagingGroupAgents(mg.id)[0];
+    for (const mg of await getMessagingGroupsByChannel(CHANNEL)) {
+      const wiring = (await getMessagingGroupAgents(mg.id))[0];
       if (!wiring) continue; // unwired row: not reachable as a conversation
-      const agent = getAgentGroup(wiring.agent_group_id);
+      const agent = await getAgentGroup(wiring.agent_group_id);
       conversations.set(mg.platform_id, {
         id: mg.platform_id,
         title: mg.name || 'Conversation',
@@ -297,8 +297,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
   }
 
-  function agentList(): Array<{ id: string; name: string }> {
-    return getAllAgentGroups().map((a) => ({ id: a.id, name: a.name }));
+  async function agentList(): Promise<Array<{ id: string; name: string }>> {
+    return (await getAllAgentGroups()).map((a) => ({ id: a.id, name: a.name }));
   }
 
   const allowedOrigins = opts.allowedOrigins ?? [];
@@ -394,11 +394,11 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
   }
 
-  function helloFrame(): unknown {
+  async function helloFrame(): Promise<unknown> {
     return {
       type: 'hello',
       protocol: PROTOCOL_VERSION,
-      agents: agentList(),
+      agents: await agentList(),
       conversations: [...conversations.values()],
       // What this client may ask of the host, enumerated from the `ncl`
       // registry. A UI must be able to render "restart" only when it will
@@ -407,7 +407,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // Cards still waiting for an answer, read from the DB on every connect.
       // A client that has been away — or is new to the tab — gets the same
       // set as one that watched them arrive.
-      approvals: openCardFrames(),
+      approvals: await openCardFrames(),
     };
   }
 
@@ -417,8 +417,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * resolveWiringDefaults, exactly like `ncl wirings create` — the adapter
    * never hand-rolls wiring policy.
    */
-  function createConversation(socket: WebSocket, agentGroupId: unknown, title: unknown): void {
-    const agent = typeof agentGroupId === 'string' ? getAgentGroup(agentGroupId) : undefined;
+  async function createConversation(socket: WebSocket, agentGroupId: unknown, title: unknown): Promise<void> {
+    const agent = typeof agentGroupId === 'string' ? await getAgentGroup(agentGroupId) : undefined;
     if (!agent) {
       send(socket, { type: 'error', error: 'unknown agentGroupId — pick one from hello.agents' });
       return;
@@ -428,7 +428,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     const name = (typeof title === 'string' && title.trim()) || 'New conversation';
     const createdAt = new Date().toISOString();
 
-    createMessagingGroup({
+    await createMessagingGroup({
       id: randomUUID(),
       channel_type: CHANNEL,
       platform_id: id,
@@ -439,14 +439,14 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       created_at: createdAt,
     });
 
-    const mg = getMessagingGroupsByChannel(CHANNEL).find((m) => m.platform_id === id);
+    const mg = (await getMessagingGroupsByChannel(CHANNEL)).find((m) => m.platform_id === id);
     if (!mg) {
       send(socket, { type: 'error', error: 'conversation could not be created' });
       return;
     }
 
     const defaults = resolveWiringDefaults(CHANNEL, false, agent.name, CHANNEL);
-    createMessagingGroupAgent({
+    await createMessagingGroupAgent({
       id: randomUUID(),
       messaging_group_id: mg.id,
       agent_group_id: agent.id,
@@ -502,7 +502,12 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * echoed back on the user's own frame so the sender sees their attachment
    * in the transcript rather than an empty bubble.
    */
-  function handleClientMessage(socket: WebSocket, conversationId: unknown, text: string, uploadIds: unknown): void {
+  async function handleClientMessage(
+    socket: WebSocket,
+    conversationId: unknown,
+    text: string,
+    uploadIds: unknown,
+  ): Promise<void> {
     if (typeof conversationId !== 'string' || !conversations.has(conversationId)) {
       send(socket, { type: 'error', error: 'unknown conversationId — send { type: "new" } first' });
       return;
@@ -552,7 +557,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
 
     try {
       // The conversation id IS the platform id — one messaging group each.
-      setupConfig?.onInbound(conversationId, null, inbound);
+      // Awaited: onInbound resolves the mailbox write, and a rejection this
+      // does not wait for would escape the catch below as an unhandled
+      // rejection, reporting a failed delivery to the client as a success.
+      await setupConfig?.onInbound(conversationId, null, inbound);
     } catch (err) {
       log.error('Web onInbound failed', { err, conversationId });
       send(socket, { type: 'error', error: 'delivery to agent failed', conversationId });
@@ -584,20 +592,25 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * unlike the wall-clock cursor of the in-memory replay this replaced, it
    * still means something after a host restart.
    */
-  function handleHistory(socket: WebSocket, conversationId: unknown, beforeSeq: unknown, limit: unknown): void {
+  async function handleHistory(
+    socket: WebSocket,
+    conversationId: unknown,
+    beforeSeq: unknown,
+    limit: unknown,
+  ): Promise<void> {
     if (typeof conversationId !== 'string' || !conversations.has(conversationId)) {
       send(socket, { type: 'error', error: 'unknown conversationId' });
       return;
     }
     const capped = typeof limit === 'number' && limit > 0 ? Math.min(limit, HISTORY_LIMIT_MAX) : HISTORY_LIMIT_DEFAULT;
-    const page = readHistory(conversationId, {
+    const page = await readHistory(conversationId, {
       beforeSeq: typeof beforeSeq === 'number' ? beforeSeq : null,
       limit: capped,
     });
     send(socket, { type: 'history', conversationId, turns: page.turns, hasMore: page.hasMore });
   }
 
-  function handleRename(socket: WebSocket, conversationId: unknown, title: unknown): void {
+  async function handleRename(socket: WebSocket, conversationId: unknown, title: unknown): Promise<void> {
     const conversation = typeof conversationId === 'string' ? conversations.get(conversationId) : undefined;
     if (!conversation) {
       send(socket, { type: 'error', error: 'unknown conversationId' });
@@ -607,8 +620,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       send(socket, { type: 'error', error: 'title required', conversationId: conversation.id });
       return;
     }
-    const mg = getMessagingGroupsByChannel(CHANNEL).find((m) => m.platform_id === conversation.id);
-    if (mg) updateMessagingGroup(mg.id, { name: title.trim() });
+    const mg = (await getMessagingGroupsByChannel(CHANNEL)).find((m) => m.platform_id === conversation.id);
+    if (mg) await updateMessagingGroup(mg.id, { name: title.trim() });
     conversation.title = title.trim();
     broadcast({ type: 'conversation', conversation });
   }
@@ -767,7 +780,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
 
     if (route === '/list' && (method === 'GET' || method === 'HEAD')) {
-      const result = scope === 'skills' ? listSkills(group, target) : listWorkspace(group, target);
+      const result = scope === 'skills' ? await listSkills(group, target) : await listWorkspace(group, target);
       if (!result.ok) {
         json(req, res, result.status, { error: result.error });
         return;
@@ -782,7 +795,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
 
     if (method === 'GET' || method === 'HEAD') {
-      serveWorkspaceFile(req, res, group, target, scope);
+      await serveWorkspaceFile(req, res, group, target, scope);
       return;
     }
 
@@ -811,7 +824,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
         json(req, res, 413, { error: `write exceeds ${MAX_WORKSPACE_WRITE_BYTES} bytes` });
         return;
       }
-      const result = writeWorkspaceFile(group, target, body, {
+      const result = await writeWorkspaceFile(group, target, body, {
         ifMatch: headerValue(req, 'if-match'),
         ifNoneMatch: headerValue(req, 'if-none-match'),
       });
@@ -825,7 +838,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
 
     if (method === 'DELETE') {
-      const result = deleteWorkspaceFile(group, target, {
+      const result = await deleteWorkspaceFile(group, target, {
         ifMatch: headerValue(req, 'if-match'),
         ifNoneMatch: headerValue(req, 'if-none-match'),
       });
@@ -841,14 +854,14 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
   }
 
   /** Stream one workspace file, with the ETag an editor saves against. */
-  function serveWorkspaceFile(
+  async function serveWorkspaceFile(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     group: string,
     target: string,
     scope: WorkspaceScope,
-  ): void {
-    const file = scope === 'skills' ? readSkillFile(group, target) : readWorkspaceFile(group, target);
+  ): Promise<void> {
+    const file = scope === 'skills' ? await readSkillFile(group, target) : await readWorkspaceFile(group, target);
     if (!file.ok) {
       json(req, res, file.status, { error: file.error });
       return;
@@ -927,13 +940,13 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
    * may have been answered from another tab, from Telegram, or by the sweep,
    * and the client has to be able to say so.
    */
-  function handleApprovalResponse(socket: WebSocket, frame: Record<string, unknown>): void {
+  async function handleApprovalResponse(socket: WebSocket, frame: Record<string, unknown>): Promise<void> {
     const parsed = parseApprovalResponse(frame);
     if ('error' in parsed) {
       send(socket, { type: 'error', error: parsed.error });
       return;
     }
-    const kind = lookupCard(parsed.approvalId);
+    const kind = await lookupCard(parsed.approvalId);
     if (!kind) {
       send(socket, {
         type: 'approval-result',
@@ -955,7 +968,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     log.info('Web card answered', { approvalId: parsed.approvalId, kind, value: parsed.value });
   }
 
-  function handleFrame(socket: WebSocket, raw: string): void {
+  async function handleFrame(socket: WebSocket, raw: string): Promise<void> {
     let frame: {
       type?: unknown;
       text?: unknown;
@@ -979,24 +992,24 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     }
 
     if (frame.type === 'message') {
-      handleClientMessage(
+      await handleClientMessage(
         socket,
         frame.conversationId,
         typeof frame.text === 'string' ? frame.text : '',
         frame.uploadIds,
       );
     } else if (frame.type === 'new') {
-      createConversation(socket, frame.agentGroupId, frame.title);
+      await createConversation(socket, frame.agentGroupId, frame.title);
     } else if (frame.type === 'rename') {
-      handleRename(socket, frame.conversationId, frame.title);
+      await handleRename(socket, frame.conversationId, frame.title);
     } else if (frame.type === 'history') {
-      handleHistory(socket, frame.conversationId, frame.beforeSeq, frame.limit);
+      await handleHistory(socket, frame.conversationId, frame.beforeSeq, frame.limit);
     } else if (frame.type === 'list') {
-      send(socket, helloFrame());
+      send(socket, await helloFrame());
     } else if (frame.type === 'control') {
       handleControl(socket, frame as Record<string, unknown>);
     } else if (frame.type === 'approval-response') {
-      handleApprovalResponse(socket, frame as Record<string, unknown>);
+      await handleApprovalResponse(socket, frame as Record<string, unknown>);
     } else {
       send(socket, { type: 'error', error: `unknown frame type: ${String(frame.type)}` });
     }
@@ -1010,7 +1023,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
 
     async setup(config: ChannelSetup): Promise<void> {
       setupConfig = config;
-      loadConversations();
+      await loadConversations();
       // Cards resolved anywhere — another tab, Telegram, `ncl` — settle in
       // every connected client. Cleared on teardown so a stopped adapter
       // never holds a stale socket set.
@@ -1092,14 +1105,24 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
           sockets.add(ws);
           log.info('Web channel client connected', { clients: sockets.size });
 
-          ws.on('message', (data) => handleFrame(ws, data.toString()));
+          // A socket listener cannot await: a frame that fails is logged and
+          // answered here rather than surfacing as an unhandled rejection.
+          ws.on('message', (data) => {
+            void handleFrame(ws, data.toString()).catch((err: unknown) => {
+              log.error('Web frame handling failed', { err });
+              send(ws, { type: 'error', error: 'frame handling failed' });
+            });
+          });
           ws.on('close', () => {
             sockets.delete(ws);
             log.info('Web channel client disconnected', { clients: sockets.size });
           });
           ws.on('error', (err) => log.warn('Web channel socket error', { err }));
 
-          send(ws, helloFrame());
+          void helloFrame().then(
+            (hello) => send(ws, hello),
+            (err: unknown) => log.error('Web hello frame failed', { err }),
+          );
         });
       });
 
@@ -1150,7 +1173,7 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // fall off the end of this function and be destroyed in silence.
       const content = message.content;
       if (isRecord(content) && content.type === 'ask_question') {
-        const card = cardFrameForDelivery(platformId, content);
+        const card = await cardFrameForDelivery(platformId, content);
         if (!card) {
           throw new Error(`web: unrenderable ask_question payload (id ${String(content.questionId ?? '')})`);
         }

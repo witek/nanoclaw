@@ -87,8 +87,8 @@ function makeSetup(): ChannelSetup {
   return { onInbound: vi.fn(), onInboundEvent: vi.fn(), onMetadata: vi.fn(), onAction: vi.fn() };
 }
 
-function seedAgent(id: string, name: string): void {
-  createAgentGroup({
+async function seedAgent(id: string, name: string): Promise<void> {
+  await createAgentGroup({
     id,
     name,
     folder: name.toLowerCase(),
@@ -104,8 +104,8 @@ describe('web channel control frames', () => {
   let hello: Record<string, unknown>;
 
   beforeEach(async () => {
-    runMigrations(initTestDb());
-    seedAgent('ag-nano', 'Nano');
+    await runMigrations(await initTestDb());
+    await seedAgent('ag-nano', 'Nano');
     port = await getFreePort();
     adapter = createWebAdapter({ port, authToken: TEST_TOKEN });
     await adapter.setup(makeSetup());
@@ -117,7 +117,7 @@ describe('web channel control frames', () => {
   afterEach(async () => {
     client.socket.close();
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 
@@ -127,7 +127,7 @@ describe('web channel control frames', () => {
     return client.next();
   }
 
-  it('advertises the command registry in hello.capabilities', () => {
+  it('advertises the command registry in hello.capabilities', async () => {
     expect(hello.protocol).toBe(12);
     const caps = hello.capabilities as Array<{ name: string; description: string; resource?: string; access: string }>;
     expect(caps.length).toBeGreaterThan(10);
@@ -153,7 +153,7 @@ describe('web channel control frames', () => {
   it('writes through to the DB — no agent, no approval card', async () => {
     const res = await control({ id: 'r3', command: 'groups-update', args: { id: 'ag-nano', name: 'Nano II' } });
     expect(res).toMatchObject({ id: 'r3', ok: true });
-    expect(getAgentGroup('ag-nano')!.name).toBe('Nano II');
+    expect((await getAgentGroup('ag-nano'))!.name).toBe('Nano II');
   });
 
   it('reports an unknown command as a failed result, not a dropped frame', async () => {
@@ -174,7 +174,7 @@ describe('web channel control frames', () => {
     const res = await control({ id: 'r6', command: 'groups-delete', args: { help: true } });
     expect(res).toMatchObject({ id: 'r6', ok: true });
     expect(String(res.human)).toContain('groups');
-    expect(getAgentGroup('ag-nano')).toBeTruthy();
+    expect(await getAgentGroup('ag-nano')).toBeTruthy();
   });
 
   it('rejects a frame with no command, and one with non-object args', async () => {

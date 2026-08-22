@@ -100,7 +100,10 @@ describe('host CLI flags', () => {
   it('reports malformed stdin as an input error, not an unexpected failure', () => {
     const result = spawnSync(
       process.execPath,
-      ['--import', 'tsx', 'src/cli/client.ts', 'groups', 'list', '--stdin-json'],
+      // --no-deprecation: the tsx loader trips Node's module.register()
+      // deprecation on newer runtimes, and that warning would land on the
+      // child's stderr, which this test asserts carries the CLI's error alone.
+      ['--no-deprecation', '--import', 'tsx', 'src/cli/client.ts', 'groups', 'list', '--stdin-json'],
       {
         cwd: process.cwd(),
         encoding: 'utf8',

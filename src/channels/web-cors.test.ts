@@ -35,41 +35,41 @@ vi.mock('../config.js', async () => {
 });
 
 describe('web CORS policy', () => {
-  it('parses a comma list, trimming space and trailing slashes', () => {
+  it('parses a comma list, trimming space and trailing slashes', async () => {
     expect(parseAllowedOrigins(' http://a.test , http://b.test/ ')).toEqual(['http://a.test', 'http://b.test']);
     expect(parseAllowedOrigins('')).toEqual([]);
     expect(parseAllowedOrigins(null)).toEqual([]);
   });
 
-  it('allows any loopback origin, on any port, when nothing is configured', () => {
+  it('allows any loopback origin, on any port, when nothing is configured', async () => {
     for (const origin of ['http://localhost:50015', 'http://127.0.0.1:3000', 'https://localhost:8443']) {
       expect(resolveAllowedOrigin(origin, [])).toBe(origin);
     }
   });
 
-  it('refuses a non-loopback origin by default', () => {
+  it('refuses a non-loopback origin by default', async () => {
     expect(resolveAllowedOrigin('https://example.com', [])).toBeNull();
     // A hostname that merely CONTAINS a loopback name is a different host.
     expect(resolveAllowedOrigin('http://localhost.example.com', [])).toBeNull();
   });
 
-  it('honours an explicit allowlist in place of the loopback default', () => {
+  it('honours an explicit allowlist in place of the loopback default', async () => {
     const list = ['https://ui.example.com'];
     expect(resolveAllowedOrigin('https://ui.example.com', list)).toBe('https://ui.example.com');
     // Configuring a list narrows: loopback is no longer implied.
     expect(resolveAllowedOrigin('http://localhost:50015', list)).toBeNull();
   });
 
-  it('echoes any origin under `*`', () => {
+  it('echoes any origin under `*`', async () => {
     expect(resolveAllowedOrigin('https://anywhere.test', ['*'])).toBe('https://anywhere.test');
   });
 
-  it('sends no header at all when there is no Origin', () => {
+  it('sends no header at all when there is no Origin', async () => {
     expect(resolveAllowedOrigin(undefined, ['*'])).toBeNull();
     expect(corsHeaders({ headers: {} } as http.IncomingMessage, ['*'])).toEqual({});
   });
 
-  it('varies on Origin so a cache cannot cross the allowance over', () => {
+  it('varies on Origin so a cache cannot cross the allowance over', async () => {
     const req = { headers: { origin: 'http://localhost:1234' } } as unknown as http.IncomingMessage;
     expect(corsHeaders(req, [])).toMatchObject({
       'Access-Control-Allow-Origin': 'http://localhost:1234',
@@ -77,13 +77,13 @@ describe('web CORS policy', () => {
     });
   });
 
-  it('never claims credentials support', () => {
+  it('never claims credentials support', async () => {
     const req = { headers: { origin: 'http://localhost:1234' } } as unknown as http.IncomingMessage;
     const headers = { ...corsHeaders(req, ['*'], { expose: true }) };
     expect(Object.keys(headers)).not.toContain('Access-Control-Allow-Credentials');
   });
 
-  it('answers a preflight without any auth check', () => {
+  it('answers a preflight without any auth check', async () => {
     const req = { headers: { origin: 'http://localhost:1234' } } as unknown as http.IncomingMessage;
     let status = 0;
     let headers: Record<string, string> = {};
@@ -148,8 +148,8 @@ describe('web channel HTTP routes under CORS', () => {
   let port: number;
 
   beforeEach(async () => {
-    runMigrations(initTestDb());
-    createAgentGroup({
+    await runMigrations(await initTestDb());
+    await createAgentGroup({
       id: 'ag-nano',
       name: 'Nano',
       folder: 'nano',
@@ -163,7 +163,7 @@ describe('web channel HTTP routes under CORS', () => {
 
   afterEach(async () => {
     await adapter.teardown();
-    closeDb();
+    await closeDb();
     fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
   });
 
