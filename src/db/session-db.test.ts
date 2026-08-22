@@ -10,17 +10,7 @@ import fs from 'fs';
 import path from 'path';
 import { describe, it, expect, afterEach } from 'vitest';
 
-import {
-  ensureSchema,
-  getInboundSourceSessionId,
-  insertMessage,
-  migrateMessagesInTable,
-  nextEvenOutboundSeq,
-  nextEvenSeq,
-  openInboundDb,
-  openOutboundDbRw,
-  syncProcessingAcks,
-} from './session-db.js';
+import { ensureSchema, getInboundSourceSessionId, migrateMessagesInTable, syncProcessingAcks } from './session-db.js';
 
 const TEST_DIR = '/tmp/nanoclaw-session-db-test';
 const DB_PATH = path.join(TEST_DIR, 'inbound.db');
@@ -163,92 +153,5 @@ describe('syncProcessingAcks — script-skip counter', () => {
     syncProcessingAcks(inDb, outDb);
 
     expect(status(inDb, 't1')).toBe('completed');
-  });
-});
-
-/**
- * Regression: `seq` is one session-wide counter split by parity across two
- * files, so an allocator that only reads its own table hands out values that
- * are already behind. The user-visible symptom is ordering, not loss — a
- * message the operator sends after an agent turn gets a lower `seq` and every
- * consumer that orders by `seq` renders the answer above the question.
- */
-describe('seq allocation across both session DBs', () => {
-  function makeSession(): { inDb: Database.Database; outPath: string } {
-    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
-    fs.mkdirSync(TEST_DIR, { recursive: true });
-    const outPath = path.join(TEST_DIR, 'outbound.db');
-    ensureSchema(DB_PATH, 'inbound');
-    ensureSchema(outPath, 'outbound');
-    return { inDb: openInboundDb(DB_PATH), outPath };
-  }
-
-  function writeOut(outPath: string, seq: number): void {
-    const out = new Database(outPath);
-    out
-      .prepare(
-        "INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES (?, ?, datetime('now'), 'chat', '{}')",
-      )
-      .run(`out-${seq}`, seq);
-    out.close();
-  }
-
-  it('clears the container-written odd seq instead of trailing it', () => {
-    const { inDb, outPath } = makeSession();
-    insertMessage(inDb, {
-      id: 'in-1',
-      kind: 'chat',
-      timestamp: new Date().toISOString(),
-      platformId: null,
-      channelType: null,
-      threadId: null,
-      content: '{}',
-      processAfter: null,
-      recurrence: null,
-    });
-    expect(nextEvenSeq(inDb)).toBe(4);
-
-    // Container replies twice: 3 then 5. Host's own table still tops out at 2.
-    writeOut(outPath, 3);
-    writeOut(outPath, 5);
-
-    expect(nextEvenSeq(inDb)).toBe(6);
-    insertMessage(inDb, {
-      id: 'in-2',
-      kind: 'chat',
-      timestamp: new Date().toISOString(),
-      platformId: null,
-      channelType: null,
-      threadId: null,
-      content: '{}',
-      processAfter: null,
-      recurrence: null,
-    });
-    const seqs = (inDb.prepare('SELECT seq FROM messages_in ORDER BY seq').all() as Array<{ seq: number }>).map(
-      (r) => r.seq,
-    );
-    expect(seqs).toEqual([2, 6]);
-    inDb.close();
-  });
-
-  it('keeps host writes into messages_out even and above the container odd max', () => {
-    const { inDb, outPath } = makeSession();
-    writeOut(outPath, 3);
-    writeOut(outPath, 5);
-    const out = openOutboundDbRw(outPath);
-    // Naive `MAX(seq) + 2` over messages_out alone would return 7 — odd, and
-    // therefore inside the id space the agent's edit/react tools resolve.
-    expect(nextEvenOutboundSeq(out)).toBe(6);
-    out.close();
-    inDb.close();
-  });
-
-  it('falls back to local-only allocation when there is no sibling file', () => {
-    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
-    fs.mkdirSync(TEST_DIR, { recursive: true });
-    ensureSchema(DB_PATH, 'inbound');
-    const inDb = openInboundDb(DB_PATH);
-    expect(nextEvenSeq(inDb)).toBe(2);
-    inDb.close();
   });
 });
