@@ -58,11 +58,6 @@ export const STORE_DIR = path.resolve(PROJECT_ROOT, 'store');
 export const GROUPS_DIR = path.resolve(PROJECT_ROOT, 'groups');
 export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
 export const CENTRAL_DB_PATH = path.join(DATA_DIR, 'v2.db');
-// The shared container skills, as they sit on the host. Mounted read-only at
-// /app/skills in every container, which is what the per-group skill store's
-// symlinks point at — so a host-side reader of that store maps
-// `/app/skills/<name>` back through here.
-export const SHARED_SKILLS_DIR = path.resolve(PROJECT_ROOT, 'container', 'skills');
 // Local agent-template library. Committed but ships empty (+ README). Resolved
 // once at load. Override to another LOCAL path via NANOCLAW_TEMPLATES_DIR; never
 // a remote URL, never an ncl flag, never runtime-mutable.

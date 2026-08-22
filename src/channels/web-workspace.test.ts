@@ -34,8 +34,9 @@ vi.mock('../config.js', async () => {
   return {
     ...actual,
     DATA_DIR: nodePath.join(root, 'data'),
+    // web-workspace derives the shared-skills dir from GROUPS_DIR's parent,
+    // so relocating GROUPS_DIR relocates it too.
     GROUPS_DIR: nodePath.join(root, 'groups'),
-    SHARED_SKILLS_DIR: nodePath.join(root, 'container', 'skills'),
   };
 });
 

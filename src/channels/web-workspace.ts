@@ -53,7 +53,7 @@ import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { DATA_DIR, GROUPS_DIR, SHARED_SKILLS_DIR } from '../config.js';
+import { DATA_DIR, GROUPS_DIR } from '../config.js';
 import { getAgentGroup } from '../db/agent-groups.js';
 import { contentTypeFor } from './web-files.js';
 
@@ -674,6 +674,22 @@ export interface GroupSkill {
 
 /** Container path prefix the store's shared-skill symlinks point at. */
 const CONTAINER_SKILLS_PREFIX = '/app/skills/';
+
+/**
+ * The shared container skills as they sit on the host — the other side of the
+ * `/app/skills` read-only mount the per-group store symlinks into, so a
+ * `/app/skills/<name>` target maps back through here.
+ *
+ * Derived here rather than exported from config.ts: trunk resolves this same
+ * path inline at each of its own call sites (container-runner, claude-md
+ * compose, the docker driver), and matching that keeps config.ts identical to
+ * upstream instead of carrying a one-line local delta through every merge.
+ *
+ * Anchored on GROUPS_DIR's parent rather than a fresh `process.cwd()` read so
+ * it tracks the single project root config.ts already resolved — which is also
+ * what lets a test relocate the whole tree by mocking config.
+ */
+const SHARED_SKILLS_DIR = path.resolve(GROUPS_DIR, '..', 'container', 'skills');
 
 /** Where the container's `~/.claude/skills` lives on the host. */
 function skillStoreDir(agentGroupId: string): string {
