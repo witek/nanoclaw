@@ -11,3 +11,4 @@ import './telegram.js';
 import './emacs.js';
 import './slack.js';
 import './web.js';
+import './slack-a2a-guard.js';
