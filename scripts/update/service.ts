@@ -16,6 +16,11 @@ export function createCommandRunner(): CommandRunner {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      // The captured commands include `pnpm test` and the image build, both of
+      // which print far more than Node's 1 MB default allows. Overflowing it
+      // kills the child with ENOBUFS, which the transaction then reports as a
+      // validation failure with no relation to what was being validated.
+      maxBuffer: 256 * 1024 * 1024,
     }).trim();
   return {
     run,
