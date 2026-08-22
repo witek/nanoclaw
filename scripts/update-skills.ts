@@ -227,6 +227,10 @@ export async function refreshInstalledSkills(
             cwd: root,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
+            // Node's 1 MB default is well under what a package install prints;
+            // overflowing it kills the child with ENOBUFS and fails the
+            // refresh for reasons that have nothing to do with the refresh.
+            maxBuffer: 256 * 1024 * 1024,
           });
         },
         resolveDependencyCommand: (request) => portableDependencyCommand(root, bunOnHost, request),
