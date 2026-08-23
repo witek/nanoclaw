@@ -9,6 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { containerRuntimeBin } from '../src/container-runtime.js';
 import { readEnvFile } from '../src/env.js';
 import { log } from '../src/log.js';
 import { getLaunchdLabel, getSystemdUnit } from '../src/install-slug.js';
@@ -108,13 +109,18 @@ export async function run(_args: string[]): Promise<void> {
 
   log.info('Service status', { service, runningFromPath });
 
-  // 2. Check container runtime
+  // 2. Check container runtime — the CONFIGURED one, not docker.
+  //
+  // Probing docker on a podman install is worse than not probing: docker may
+  // well be installed and healthy on the same host, so the check would report
+  // a green runtime while the runtime NanoClaw actually spawns into is broken.
+  const runtimeBin = containerRuntimeBin();
   let containerRuntime = 'none';
   try {
-    execSync('docker info', { stdio: 'ignore' });
-    containerRuntime = 'docker';
+    execSync(`${runtimeBin} info`, { stdio: 'ignore' });
+    containerRuntime = runtimeBin;
   } catch {
-    // Docker not running
+    // Configured runtime unreachable
   }
 
   // 3. Check credentials
@@ -196,11 +202,11 @@ export async function run(_args: string[]): Promise<void> {
   // and fell back to `./container/build.sh` would leave `.env` saying "hardened"
   // over locally built bits. IMAGE_SOURCE is the operator's intent, read from
   // `.env`; IMAGE_SOURCE_ACTUAL is read off the image itself and cannot be
-  // talked into agreeing. Only inspect once `docker info` has already
+  // talked into agreeing. Only inspect once `<runtime> info` has already
   // succeeded — otherwise a stopped daemon reads as "image missing".
   const imageSource = readImageSource();
   const image =
-    containerRuntime === 'docker'
+    containerRuntime !== 'none'
       ? inspectAgentImage(projectRoot)
       : { source: 'unknown' as const, registryDigest: undefined };
 

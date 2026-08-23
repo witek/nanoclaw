@@ -1,5 +1,15 @@
 /**
- * Docker driver — the permanent OSS/dev realization.
+ * Docker-dialect driver — the permanent OSS/dev realization.
+ *
+ * "Docker dialect" rather than "Docker": every argv this file emits is the
+ * Docker CLI grammar, which Podman implements deliberately and compatibly. The
+ * class is therefore parameterized by `bin`/`kind` and by the two places the
+ * runtimes genuinely differ — user identity (`userArgsFor`) and network
+ * topology (`networkArgsFor`) — instead of being forked wholesale. Forking
+ * would duplicate the choreography below (idempotency, adoption, watch-gap
+ * reconciliation, attach supervision) into a second copy that drifts; those
+ * behaviors are the contract, not the dialect. See `podman-driver.ts` for what
+ * the podman realization actually changes.
  *
  * Everything an orchestrator-backed driver would get for free (ordering, GC,
  * admission) is done here explicitly, in code. That asymmetry is the point:
@@ -49,9 +59,35 @@ import {
 
 export interface DockerDriverOptions extends MountPolicy {
   cli?: Cli;
-  /** Docker network the session's containers attach to, resolved by the overlay. */
+  /** Runtime CLI binary. Only consulted when `cli` is absent (tests inject a fake). */
+  bin?: string;
+  /** Reported identity. Diagnostics only — nothing above the seam may branch on it. */
+  kind?: string;
+  /**
+   * Runtime network the session's containers attach to, resolved at registration.
+   */
   networkArgsFor?: (spec: SessionSpec) => string[];
+  /**
+   * Container states `reapResidue` treats as corpses, as the runtime's own
+   * `ps --filter status=` vocabulary spells them. The two dialects do NOT
+   * agree: podman has no `dead` state and REJECTS the filter outright
+   * (`unknown container state: dead: invalid argument`), which fails the whole
+   * listing — so a single hardcoded list silently disables orphan reaping on
+   * podman, and stale containers accumulate forever behind one warn line.
+   */
+  reapStatuses?: readonly string[];
+  /**
+   * How `spec.runAs` becomes argv. Docker maps container uids to host uids
+   * directly, so `--user uid:gid` says everything. Rootless Podman does not:
+   * the same flag names a uid INSIDE a user namespace that maps to a subuid on
+   * the host, so a bind-mounted workspace would come back owned by a subuid.
+   * The podman realization substitutes a keep-id mapping here.
+   */
+  userArgsFor?: (spec: SessionSpec) => string[];
 }
+
+/** Docker's corpse states. Podman's differ — see `reapStatuses`. */
+export const DOCKER_REAP_STATUSES = ['exited', 'created', 'dead'] as const;
 
 /** Watch reconnection: bounded backoff, never give up (see `watchSessions`). */
 const WATCH_RECOVERY_BASE_MS = 1_000;
@@ -63,7 +99,7 @@ interface InstallWatch {
 }
 
 export class DockerSessionDriver implements SessionDriver {
-  readonly kind = 'docker' as const;
+  readonly kind: string;
   readonly #cli: Cli;
   readonly #policy: MountPolicy;
   /** One `docker events` subscription per install slug — never per session. */
@@ -77,7 +113,8 @@ export class DockerSessionDriver implements SessionDriver {
   readonly #knownKeys = new Map<string, Map<string, SessionKey>>();
 
   constructor(private readonly opts: DockerDriverOptions) {
-    this.#cli = opts.cli ?? realCli('docker');
+    this.#cli = opts.cli ?? realCli(opts.bin ?? 'docker');
+    this.kind = opts.kind ?? 'docker';
     this.#policy = opts;
   }
 
@@ -100,7 +137,7 @@ export class DockerSessionDriver implements SessionDriver {
   }
 
   async ensureReady(): Promise<void> {
-    ensureDockerRunning(this.#cli);
+    ensureRuntimeRunning(this.#cli);
   }
 
   async prepare(spec: SessionSpec): Promise<SessionHandle> {
@@ -115,7 +152,7 @@ export class DockerSessionDriver implements SessionDriver {
       // here. Composition gates on capabilities().auxiliaryContainers, so this
       // is the backstop for a composer that did not.
       throw specInvalid(
-        `docker driver does not manage container role '${extra[0].role}'; ` +
+        `${this.kind} driver does not manage container role '${extra[0].role}'; ` +
           `auxiliary containers require a driver with capabilities().auxiliaryContainers`,
       );
     }
@@ -140,7 +177,7 @@ export class DockerSessionDriver implements SessionDriver {
     args.push(...labelArgs(labelsForKey(spec.key, 'agent', { ...spec.labels, ...(agent.labels ?? {}) })));
     args.push(...resourceArgs(spec));
     args.push(...hardeningArgs(spec));
-    args.push(...userArgs(spec));
+    args.push(...(this.opts.userArgsFor ?? userArgs)(spec));
     // Composed env first, contributed env second: on a duplicate `-e` key
     // Docker's last flag wins, which realizes the contract rule that the
     // contributed lane overrides composed literals (see ContainerSpec).
@@ -327,12 +364,7 @@ export class DockerSessionDriver implements SessionDriver {
         '-a',
         '--filter',
         `label=${LABELS.install}=${installSlug}`,
-        '--filter',
-        'status=exited',
-        '--filter',
-        'status=created',
-        '--filter',
-        'status=dead',
+        ...(this.opts.reapStatuses ?? DOCKER_REAP_STATUSES).flatMap((status) => ['--filter', `status=${status}`]),
         '--format',
         '{{.Names}}',
       ]);
@@ -539,10 +571,10 @@ class DockerHandle implements SessionHandle {
     }
   }
 
-  /** `docker exec` against this session's container — see `SessionExecSpec`. */
+  /** `<runtime> exec` against this session's container — see `SessionExecSpec`. */
   execSpec(command: string[]): SessionExecSpec {
     return {
-      bin: 'docker',
+      bin: this.cli.bin,
       argsTty: ['exec', '-it', this.name, ...command],
       argsPlain: ['exec', '-i', this.name, ...command],
     };
@@ -557,14 +589,21 @@ function keyId(key: SessionKey): string {
 // ---------- realization helpers (absorbed from container-runtime.ts) ----------
 
 /**
- * `docker ps` state → seam phase. 'created' is prepared-not-started — an
+ * `ps` state → seam phase. 'created' is prepared-not-started — an
  * adoption-adjacent incarnation, NOT a corpse; treating it as terminal would
  * have adoption tear down freshly-prepared sessions.
+ *
+ * The two dialects spell a finished container differently in THIS field:
+ * docker's `ps` says `exited`, podman's says `stopped` (podman reserves
+ * `exited` for `inspect`'s `.State.Status`, which `SessionHandle.status` reads
+ * separately). Both land in the terminal default, but only by accident of it
+ * being a default — named here so a future refactor that turns this into an
+ * exhaustive match does not quietly drop podman's corpses on the floor.
  */
 export function dockerStatePhase(state: string): SessionPhase {
   if (state === 'running' || state === 'paused' || state === 'restarting') return 'running';
   if (state === 'created') return 'starting';
-  // exited, dead, removing — self-ended corpses awaiting cleanup.
+  // exited (docker), stopped (podman), dead, removing — self-ended corpses.
   return 'terminal';
 }
 
@@ -671,16 +710,29 @@ export function labelArgs(labels: Record<string, string>): string[] {
   return Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]);
 }
 
+/**
+ * Runtime stderr → a seam failure kind.
+ *
+ * The unavailability patterns cover both dialects. Rootless Podman has no
+ * daemon to fail to connect to, so it says none of Docker's phrases — its
+ * unavailability surfaces as a missing/refused socket, a failed user-namespace
+ * setup (`newuidmap`, "no subuid ranges"), or a stale runtime dir. Left
+ * unmatched, every one of those classified as `unknown` (retryable: false), so
+ * a podman host that was merely not ready yet would have its sessions
+ * permanently failed instead of retried.
+ */
 export function normalizeDockerError(error: unknown): Error & SessionFailure {
   const msg = error instanceof Error ? error.message : String(error);
   const failure: SessionFailure = /manifest unknown|pull access denied|not found: manifest|No such image/i.test(msg)
     ? { kind: 'image-unavailable', retryable: true }
-    : /Cannot connect to the Docker daemon|daemon is not running/i.test(msg)
+    : /Cannot connect to the Docker daemon|daemon is not running|cannot connect to Podman|unable to connect to Podman|connection refused.*podman\.sock|no subuid ranges|newuidmap|cannot re-exec process/i.test(
+          msg,
+        )
       ? { kind: 'runtime-unavailable', retryable: true }
       : /no space left|cannot allocate memory/i.test(msg)
         ? { kind: 'resources-exhausted', retryable: true }
         : // Raw runtime errors never cross the seam.
-          { kind: 'unknown', retryable: false, opaqueRef: `docker-${Date.now()}` };
+          { kind: 'unknown', retryable: false, opaqueRef: `runtime-${Date.now()}` };
   return asFailureError(failure);
 }
 
@@ -702,23 +754,34 @@ export function assertMountSourcesExist(mounts: readonly MountSpec[]): void {
   }
 }
 
-/** Ensure the container runtime is reachable. Fatal at startup — agents cannot run without it. */
-export function ensureDockerRunning(cli: Cli = realCli('docker')): void {
+/**
+ * Ensure the container runtime is reachable. Fatal at startup — agents cannot
+ * run without it.
+ *
+ * The remediation lines name the configured binary rather than "Docker": on a
+ * podman install, telling the operator to start Docker points them at the
+ * wrong runtime entirely, and `docker info` succeeding on such a host is
+ * actively misleading — it proves a runtime NanoClaw is not configured to use
+ * is healthy.
+ */
+export function ensureRuntimeRunning(cli: Cli = realCli('docker')): void {
   try {
     cli.run(['info'], { timeoutMs: 10_000 });
     log.debug('Container runtime already running');
   } catch (err) {
-    log.error('Failed to reach container runtime', { err });
+    log.error('Failed to reach container runtime', { err, bin: cli.bin });
     console.error('\n╔════════════════════════════════════════════════════════════════╗');
     console.error('║  FATAL: Container runtime failed to start                      ║');
-    console.error('║                                                                ║');
-    console.error('║  Agents cannot run without a container runtime. To fix:        ║');
-    console.error('║  1. Ensure Docker is installed and running                     ║');
-    console.error('║  2. Run: docker info                                           ║');
-    console.error('║  3. Restart NanoClaw                                           ║');
-    console.error('╚════════════════════════════════════════════════════════════════╝\n');
+    console.error('╚════════════════════════════════════════════════════════════════╝');
+    console.error('\n  Agents cannot run without a container runtime. To fix:');
+    console.error(`  1. Ensure "${cli.bin}" is installed and running`);
+    console.error(`  2. Run: ${cli.bin} info`);
+    console.error('  3. Restart NanoClaw\n');
     throw new Error('Container runtime is required but failed to start', { cause: err });
   }
 }
+
+/** @deprecated Docker-named alias kept for callers predating the podman driver. */
+export const ensureDockerRunning = ensureRuntimeRunning;
 
 export type { ContainerSpec };

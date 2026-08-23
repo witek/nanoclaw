@@ -19,7 +19,7 @@ import fs from 'fs';
 import { spawnSync } from 'child_process';
 
 import { CENTRAL_DB_PATH, CONTAINER_IMAGE_BASE } from '../src/config.js';
-import { CONTAINER_RUNTIME_BIN } from '../src/container-runtime.js';
+import { containerRuntimeBin } from '../src/container-runtime.js';
 import { getAllContainerConfigs, updateContainerConfigScalars } from '../src/db/container-configs.js';
 import { getDb, hasTable, initDb } from '../src/db/connection.js';
 import type { DbDriver } from '../src/db/driver.js';
@@ -118,7 +118,7 @@ export async function reconcileDerivedImages(): Promise<ReconcileResult> {
     // Not `-f`: a derived image still held by a running container should stay
     // until that container exits. The row is already clear, so the leftover is
     // inert — the next spawn uses the slug tag either way.
-    const rmi = spawnSync(CONTAINER_RUNTIME_BIN, ['rmi', derivedTag], { encoding: 'utf-8' });
+    const rmi = spawnSync(containerRuntimeBin(), ['rmi', derivedTag], { encoding: 'utf-8' });
     const stderr = (rmi.stderr ?? '').trim();
     if (rmi.status === 0) {
       result.removed.push(derivedTag);

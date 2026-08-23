@@ -10,7 +10,7 @@
 import { execFileSync } from 'child_process';
 
 import { EGRESS_LOCKDOWN, EGRESS_NETWORK, ONECLI_GATEWAY_CONTAINER } from './config.js';
-import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
+import { containerRuntimeBin } from './container-runtime.js';
 import { log } from './log.js';
 
 // Perimeter knobs (locked-down network, gateway container, on/off flag) are read
@@ -31,7 +31,7 @@ export class EgressLockdownError extends Error {
 
 function dockerOk(args: string[]): boolean {
   try {
-    execFileSync(CONTAINER_RUNTIME_BIN, args, { stdio: 'pipe', timeout: 15000 });
+    execFileSync(containerRuntimeBin(), args, { stdio: 'pipe', timeout: 15000 });
     return true;
   } catch {
     return false;
@@ -42,7 +42,7 @@ function dockerOk(args: string[]): boolean {
 function gatewayAttached(): boolean {
   try {
     const out = execFileSync(
-      CONTAINER_RUNTIME_BIN,
+      containerRuntimeBin(),
       ['network', 'inspect', EGRESS_NETWORK, '--format', '{{range .Containers}}{{.Name}} {{end}}'],
       { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', timeout: 15000 },
     );

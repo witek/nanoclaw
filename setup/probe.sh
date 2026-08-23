@@ -27,6 +27,10 @@ LAUNCHD_LABEL=$(launchd_label)
 SYSTEMD_UNIT=$(systemd_unit)
 AGENT_IMAGE="$(container_image_base):latest"
 
+# shellcheck source=setup/lib/container-runtime.sh
+source "$PROJECT_ROOT/setup/lib/container-runtime.sh"
+CONTAINER_RUNTIME="$(container_runtime_bin "$PROJECT_ROOT")"
+
 export PATH="$LOCAL_BIN:$PATH"
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
@@ -86,17 +90,24 @@ probe_host_deps() {
   fi
 }
 
-# Sets DOCKER_STATUS and IMAGE_PRESENT as globals.
+# Sets DOCKER_STATUS and IMAGE_PRESENT as globals, for the CONFIGURED runtime.
+#
+# The field name stays DOCKER_STATUS so every existing consumer of this probe
+# keeps working; CONTAINER_RUNTIME names which binary the answer is about. The
+# image check in particular has to ask the configured runtime: docker and podman
+# keep separate image stores, so probing docker on a podman install reports the
+# image missing when it is present (or present when the store that matters is
+# empty).
 probe_docker() {
   DOCKER_STATUS="not_found"
   IMAGE_PRESENT="false"
-  command_exists docker || return 0
-  if ! with_timeout docker info >/dev/null 2>&1; then
+  command_exists "$CONTAINER_RUNTIME" || return 0
+  if ! with_timeout "$CONTAINER_RUNTIME" info >/dev/null 2>&1; then
     DOCKER_STATUS="installed_not_running"
     return 0
   fi
   DOCKER_STATUS="running"
-  if with_timeout docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1; then
+  if with_timeout "$CONTAINER_RUNTIME" image inspect "$AGENT_IMAGE" >/dev/null 2>&1; then
     IMAGE_PRESENT="true"
   fi
 }
@@ -241,6 +252,7 @@ cat <<EOF
 OS: ${OS}
 SHELL: ${SHELL_NAME}
 HOST_DEPS: ${HOST_DEPS}
+CONTAINER_RUNTIME: ${CONTAINER_RUNTIME}
 DOCKER: ${DOCKER_STATUS}
 IMAGE_PRESENT: ${IMAGE_PRESENT}
 ONECLI_STATUS: ${ONECLI_STATUS}

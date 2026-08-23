@@ -66,7 +66,8 @@ For ad-hoc central queries from skills or scripts, use the in-tree wrapper rathe
 | `src/host-sweep.ts` | 60s sweep: `processing_ack` sync, stale detection, due-message wake, recurrence |
 | `src/session-manager.ts` | Resolves sessions; opens `inbound.db` / `outbound.db`; manages heartbeat path |
 | `src/container-runner.ts` | Spawns per-agent-group Docker containers with session DB + outbox mounts, OneCLI `ensureAgent` |
-| `src/container-runtime.ts` | Docker CLI wrapper (runtime binary, host-gateway args, mount args), orphan cleanup |
+| `src/container-runtime.ts` | `containerRuntimeBin()` — resolves the runtime binary from `NANOCLAW_RUNTIME_DRIVER` for the few paths that shell the runtime outside the driver seam (image builds, egress network, registry reconcile) |
+| `src/drivers/` | Session driver seam. `docker-driver.ts` realizes the Docker CLI dialect; `podman-driver.ts` is the same class with podman's binary and a rootless `--userns=keep-id` mapping. Selected by `NANOCLAW_RUNTIME_DRIVER` (default `docker`); both pass `conformance.test.ts`. See [docs/podman.md](docs/podman.md) |
 | `src/guard/` | Privileged-action decision seam: `guard(action, input)` → allow \| hold \| deny. Module-edge `guard.ts` adapters (cli, agent-to-agent, self-mod, permissions) define each action's decision; ncl commands + delivery actions demand a guard at registration; approved replays carry the approval row as a grant and re-run the checks. Conformance test: `src/guard/conformance.test.ts` |
 | `src/modules/permissions/access.ts` | `canAccessAgentGroup` — owner / global admin / scoped admin / member resolution against `user_roles` + `agent_group_members` |
 | `src/modules/approvals/primitive.ts` | `pickApprover`, `pickApprovalDelivery`, `requestApproval`, approval-handler registry |
@@ -308,6 +309,7 @@ This project uses pnpm with `minimumReleaseAge: 4320` (3 days) in `pnpm-workspac
 | [docs/skill-engine-seam.md](docs/skill-engine-seam.md) | Skill-engine consumer contract (wizard / pipeline / agent-relay) + boundary-rule rationale |
 | [docs/templates.md](docs/templates.md) | Agent templates: what they are, stamping via `ncl groups create --template` + the setup wizard, the OneCLI/MCP-credential model, supported providers, and how to contribute one |
 | [docs/hardened-image.md](docs/hardened-image.md) | Opt-in: pull the agent image from a registry instead of building it |
+| [docs/podman.md](docs/podman.md) | Running agents on Podman instead of Docker — host prep, what the driver changes, switching an existing install |
 
 ## Container Build Cache
 

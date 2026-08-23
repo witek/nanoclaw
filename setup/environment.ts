@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 
+import { containerRuntimeBin } from '../src/container-runtime.js';
 import { log } from '../src/log.js';
 import { inspectCentralDb } from './central-db-inspection.js';
 import { commandExists, getPlatform, isHeadless, isWSL } from './platform.js';
@@ -78,12 +79,16 @@ export async function run(_args: string[]): Promise<void> {
   const wsl = isWSL();
   const headless = isHeadless();
 
-  // Check Docker
+  // Check the configured container runtime. The status key stays DOCKER for
+  // the /setup skill and every consumer that already reads it; RUNTIME names
+  // which binary the answer is actually about, so a podman install's report is
+  // not silently read as a claim about docker.
+  const runtimeBin = containerRuntimeBin();
   let docker: 'running' | 'installed_not_running' | 'not_found' = 'not_found';
-  if (commandExists('docker')) {
+  if (commandExists(runtimeBin)) {
     try {
       const { execSync } = await import('child_process');
-      execSync('docker info', { stdio: 'ignore' });
+      execSync(`${runtimeBin} info`, { stdio: 'ignore' });
       docker = 'running';
     } catch {
       docker = 'installed_not_running';
@@ -109,6 +114,7 @@ export async function run(_args: string[]): Promise<void> {
   log.info('Environment check complete', {
     platform,
     wsl,
+    runtime: runtimeBin,
     docker,
     hasEnv,
     hasAuth,
@@ -120,6 +126,7 @@ export async function run(_args: string[]): Promise<void> {
     PLATFORM: platform,
     IS_WSL: wsl,
     IS_HEADLESS: headless,
+    RUNTIME: runtimeBin,
     DOCKER: docker,
     HAS_ENV: hasEnv,
     HAS_AUTH: hasAuth,

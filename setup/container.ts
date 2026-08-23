@@ -7,15 +7,26 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import path from 'path';
 import { setTimeout as sleep } from 'timers/promises';
 
+import { containerRuntimeBin } from '../src/container-runtime.js';
+import { podmanUserArgs } from '../src/drivers/podman-driver.js';
+import type { SessionSpec } from '../src/drivers/types.js';
 import { log } from '../src/log.js';
 import { getDefaultContainerImage } from '../src/install-slug.js';
 import { commandExists, getPlatform } from './platform.js';
 import { emitStatus } from './status.js';
 
-type DockerStatus = 'ok' | 'no-permission' | 'no-daemon' | 'other';
+type RuntimeStatus = 'ok' | 'no-permission' | 'no-daemon' | 'other';
 
-function dockerStatus(): DockerStatus {
-  const res = spawnSync('docker', ['info'], { encoding: 'utf-8' });
+/**
+ * `no-permission` is a docker-shaped diagnosis: it means the daemon is up but
+ * this process's supplementary groups do not include `docker`, which the
+ * `sg docker` re-exec below repairs. Rootless podman has no socket to be
+ * excluded from, so it never produces that answer and never takes that path —
+ * its failures are configuration (no subuid range, no user namespaces), which
+ * a re-exec cannot fix and must not disguise.
+ */
+function runtimeStatus(bin: string): RuntimeStatus {
+  const res = spawnSync(bin, ['info'], { encoding: 'utf-8' });
   if (res.status === 0) return 'ok';
   const err = `${res.stderr ?? ''}\n${res.stdout ?? ''}`;
   if (/permission denied/i.test(err)) return 'no-permission';
@@ -23,9 +34,6 @@ function dockerStatus(): DockerStatus {
   return 'other';
 }
 
-function dockerRunning(): boolean {
-  return dockerStatus() === 'ok';
-}
 
 /**
  * Try to start Docker if it's installed but idle. Poll up to 60s for the
@@ -33,8 +41,16 @@ function dockerRunning(): boolean {
  * only blocked by a group-permission error, since that won't resolve by
  * waiting (the caller handles the sg re-exec for that case).
  */
-async function tryStartDocker(): Promise<DockerStatus> {
+async function tryStartRuntime(bin: string): Promise<RuntimeStatus> {
   const platform = getPlatform();
+
+  // Rootless podman is daemonless: there is no service to start, and
+  // `systemctl start podman` would start the SYSTEM socket — a different
+  // runtime store than the one this install spawns into. A failing `podman
+  // info` here is a real configuration fault; report it rather than papering
+  // over it with a start that cannot help.
+  if (bin !== 'docker') return runtimeStatus(bin);
+
   log.info('Docker not running — attempting to start', { platform });
 
   try {
@@ -53,7 +69,7 @@ async function tryStartDocker(): Promise<DockerStatus> {
 
   for (let i = 0; i < 30; i++) {
     await sleep(2000);
-    const s = dockerStatus();
+    const s = runtimeStatus(bin);
     if (s === 'ok') {
       log.info('Docker is up');
       return 'ok';
@@ -67,10 +83,15 @@ async function tryStartDocker(): Promise<DockerStatus> {
   return 'no-daemon';
 }
 
+/** Runtimes this step knows how to acquire, verify, and build with. */
+const SUPPORTED_RUNTIMES = new Set(['docker', 'podman']);
+
 function parseArgs(args: string[]): { runtime: string } {
-  // `--runtime` is still accepted for backwards compatibility with the /setup
-  // skill, but `docker` is the only supported value.
-  let runtime = 'docker';
+  // `--runtime` overrides; otherwise the runtime follows the configured session
+  // driver. Defaulting to a literal here would build the image with docker on a
+  // podman install — into a store the host never reads, surfacing much later as
+  // "image not found" at first spawn.
+  let runtime = containerRuntimeBin();
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--runtime' && args[i + 1]) {
       runtime = args[i + 1];
@@ -135,9 +156,9 @@ function pinnedRepo(projectRoot: string): string | undefined {
  * so taking the first reports whichever sorts first — routinely not the one in
  * play. Match the expected repository and only fall back when nothing matches.
  */
-function imageDigest(image: string, expectRepo?: string): string {
+function imageDigest(image: string, runtime: string, expectRepo?: string): string {
   const res = spawnSync(
-    'docker',
+    runtime,
     ['image', 'inspect', '--format', '{{range .RepoDigests}}{{println .}}{{end}}', image],
     { encoding: 'utf-8' },
   );
@@ -177,7 +198,7 @@ export async function run(args: string[]): Promise<void> {
   const image = getDefaultContainerImage(projectRoot);
   const logFile = path.join(projectRoot, 'logs', 'setup.log');
 
-  if (runtime !== 'docker') {
+  if (!SUPPORTED_RUNTIMES.has(runtime)) {
     emitStatus('SETUP_CONTAINER', {
       RUNTIME: runtime,
       IMAGE: image,
@@ -190,7 +211,11 @@ export async function run(args: string[]): Promise<void> {
     process.exit(4);
   }
 
-  if (!commandExists('docker')) {
+  // Only docker has an installer here. Podman's install is a distro package
+  // plus subuid/subgid ranges that need root and differ per distro; guessing at
+  // it would half-configure the host and leave rootless spawns failing in a way
+  // that looks like a NanoClaw bug.
+  if (runtime === 'docker' && !commandExists('docker')) {
     log.info('Docker not found — running setup/install-docker.sh');
     try {
       execSync('bash setup/install-docker.sh', { cwd: projectRoot, stdio: 'inherit' });
@@ -199,7 +224,7 @@ export async function run(args: string[]): Promise<void> {
     }
   }
 
-  if (!commandExists('docker')) {
+  if (!commandExists(runtime)) {
     emitStatus('SETUP_CONTAINER', {
       RUNTIME: runtime,
       IMAGE: image,
@@ -213,9 +238,9 @@ export async function run(args: string[]): Promise<void> {
   }
 
   {
-    let status = dockerStatus();
+    let status = runtimeStatus(runtime);
     if (status !== 'ok') {
-      status = await tryStartDocker();
+      status = await tryStartRuntime(runtime);
     }
 
     // Socket is unreachable due to group perms — current shell's supplementary
@@ -224,7 +249,7 @@ export async function run(args: string[]): Promise<void> {
     // does this on fresh installs, but skips when Docker is already present),
     // then re-exec under `sg docker` so the child picks up docker as its
     // primary group and can talk to /var/run/docker.sock without a logout.
-    if (status === 'no-permission' && getPlatform() === 'linux' && commandExists('sg')) {
+    if (status === 'no-permission' && runtime === 'docker' && getPlatform() === 'linux' && commandExists('sg')) {
       // Ensure the current user is in the docker group — without this,
       // sg will ask for the (typically unset) group password and fail.
       const inGroup = spawnSync('id', ['-nG'], { encoding: 'utf-8' });
@@ -258,8 +283,8 @@ export async function run(args: string[]): Promise<void> {
     }
   }
 
-  const buildCmd = 'docker build';
-  const runCmd = 'docker';
+  const buildCmd = `${runtime} build`;
+  const runCmd = runtime;
 
   // Build-args from .env. Only INSTALL_CJK_FONTS is passed through today.
   // Keeps /setup and ./container/build.sh in sync — both read the same source.
@@ -306,6 +331,7 @@ export async function run(args: string[]): Promise<void> {
       // bytes also live in.
       digest = imageDigest(
         image,
+        runtime,
         readSetting(projectRoot, 'NANOCLAW_AGENT_IMAGE_REF')?.split('@')[0] ?? pinnedRepo(projectRoot),
       );
       log.info('Container image acquired', { image, digest });
@@ -382,7 +408,17 @@ export async function run(args: string[]): Promise<void> {
       const hostUid = process.getuid?.();
       const hostGid = process.getgid?.();
       if (hostUid != null && hostUid !== 0 && hostUid !== 1000) {
-        testArgs.push('--user', `${hostUid}:${hostGid}`, '-e', 'HOME=/home/node');
+        // Reuse the driver's own identity args rather than hardcoding
+        // `--user`. Under rootless podman a bare `--user` names a uid inside
+        // the user namespace, so without the keep-id mapping this test would
+        // run as an identity production never uses — and pass anyway, because
+        // the scratch mount is 0777. A smoke test that models the wrong thing
+        // is worse than none: it certifies a spawn shape that does not exist.
+        const identity =
+          runtime === 'podman'
+            ? podmanUserArgs({ runAs: { uid: hostUid, gid: hostGid ?? hostUid } } as SessionSpec)
+            : ['--user', `${hostUid}:${hostGid}`];
+        testArgs.push(...identity, '-e', 'HOME=/home/node');
       }
       testArgs.push('--entrypoint', 'bash', image, '-c', SMOKE_SCRIPT);
       const testRes = spawnSync(runCmd, testArgs, { encoding: 'utf-8' });

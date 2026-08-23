@@ -7,8 +7,8 @@
  * `if (driver === 'x')` above this seam is the thing this file exists to make
  * unnecessary.
  *
- * Only the Docker driver ships in this tree, so the harness list has one
- * entry; an out-of-tree driver adds its own harness and must pass every case
+ * Docker and podman ship in this tree, so the harness list has two entries;
+ * an out-of-tree driver adds its own harness and must pass every case
  * unchanged. The suite asserts spec-realization fidelity (including *absence*:
  * no secret env, no extra mounts), the mount-class rules, prepare idempotency,
  * adoption from labels alone, stop-is-full-teardown, and failure-taxonomy
@@ -16,8 +16,9 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { DockerSessionDriver } from './docker-driver.js';
+import { DockerSessionDriver, type DockerDriverOptions } from './docker-driver.js';
 import { FakeCli } from './fake-cli.js';
+import { PODMAN_DRIVER_KIND, podmanUserArgs } from './podman-driver.js';
 import { withSessionEvents, type SessionEventsDriver } from './session-events.js';
 import { FIXTURE_POLICY, fixtureSpec, fixtureSpecWithAux } from './spec-fixture.js';
 import { GROUP_FOLDER_LABEL, LABELS, validateSpec, type DriverCapabilities, type SessionSpec } from './types.js';
@@ -54,15 +55,15 @@ type Harness = {
   failWith(message: string): void;
 };
 
-function dockerHarness(): Harness {
-  const cli = new FakeCli('docker');
+function dockerHarness(bin = 'docker', kind = 'docker', extra: Partial<DockerDriverOptions> = {}): Harness {
+  const cli = new FakeCli(bin);
   cli.responses = [{ match: /^inspect /, throws: new Error('No such object') }];
   // Wrapped exactly as `createSessionDriver` wraps it in production: the
   // conformance surface is the seam consumers see, and `onTerminal` lives in
   // the session-events hub, not in any driver.
-  const driver = withSessionEvents(new DockerSessionDriver({ ...FIXTURE_POLICY, cli }));
+  const driver = withSessionEvents(new DockerSessionDriver({ ...FIXTURE_POLICY, cli, bin, kind, ...extra }));
   return {
-    name: 'docker',
+    name: kind,
     driver,
     cli,
     async realize(spec) {
@@ -103,7 +104,15 @@ function dockerHarness(): Harness {
 let harnesses: Harness[];
 beforeEach(() => {
   vi.clearAllMocks();
-  harnesses = [dockerHarness()];
+  // The podman realization goes through the SAME contract suite, not a
+  // reduced one. It differs from docker only in binary and user-namespace
+  // mapping, and the whole reason it reuses the class is that every behavior
+  // below is dialect-independent — a podman harness that skipped these would
+  // prove nothing about the claim.
+  harnesses = [
+    dockerHarness(),
+    dockerHarness('podman', PODMAN_DRIVER_KIND, { userArgsFor: (spec) => podmanUserArgs(spec, true) }),
+  ];
 });
 
 /**

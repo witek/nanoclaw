@@ -39,7 +39,9 @@ source "$PROJECT_ROOT/setup/lib/install-slug.sh"
 IMAGE_NAME="$(container_image_base)"
 TAG="${1:-latest}"
 LOCAL_REF="${IMAGE_NAME}:${TAG}"
-CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-docker}"
+# shellcheck source=../setup/lib/container-runtime.sh
+source "$PROJECT_ROOT/setup/lib/container-runtime.sh"
+CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-$(container_runtime_bin "$PROJECT_ROOT")}"
 
 # Caller's env takes precedence; fall back to .env.
 read_env_setting() {

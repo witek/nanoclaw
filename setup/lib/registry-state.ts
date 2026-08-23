@@ -24,6 +24,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { containerRuntimeBin } from '../../src/container-runtime.js';
 import { readEnvFile } from '../../src/env.js';
 import { getDefaultContainerImage } from '../../src/install-slug.js';
 import { removeEnvVar, upsertEnvVar } from '../set-env.js';
@@ -194,7 +195,10 @@ export function unsupportedPlatformPin(): { platform: string; available: string[
 let cachedPlatform: string | undefined;
 export function dockerPlatform(): string {
   if (cachedPlatform) return cachedPlatform;
-  const res = spawnSync('docker', ['version', '--format', '{{.Server.Arch}}'], {
+  // Podman answers `version --format '{{.Server.Arch}}'` the same way (its
+  // Version struct carries a Server field for exactly this compatibility), so
+  // the one call serves both dialects.
+  const res = spawnSync(containerRuntimeBin(), ['version', '--format', '{{.Server.Arch}}'], {
     encoding: 'utf-8',
   });
   const fromDaemon = res.status === 0 ? res.stdout.trim() : '';
@@ -250,7 +254,11 @@ export interface AgentImageInspection {
  */
 export function inspectAgentImage(projectRoot: string = process.cwd()): AgentImageInspection {
   const ref = getDefaultContainerImage(projectRoot);
-  const res = spawnSync('docker', ['image', 'inspect', ref], { encoding: 'utf-8' });
+  // Must inspect the CONFIGURED runtime's store. Docker and podman keep
+  // separate image stores, so asking docker about a podman install reports
+  // `missing` for an image that is present, or worse, reports a stale
+  // docker-side copy as the one that will actually be spawned.
+  const res = spawnSync(containerRuntimeBin(), ['image', 'inspect', ref], { encoding: 'utf-8' });
 
   if (res.error) return { ref, labels: {}, source: 'unknown' };
   if (res.status !== 0) return { ref, labels: {}, source: 'missing' };

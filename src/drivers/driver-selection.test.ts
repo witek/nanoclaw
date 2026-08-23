@@ -107,6 +107,23 @@ describe('createSessionDriver', () => {
     expect(createSessionDriver('docker').kind).toBe('docker');
   });
 
+  it('has podman pre-registered too, selectable by the same setting', () => {
+    // Podman ships in-tree rather than as an overlay (see `podman-driver.ts`),
+    // so selecting it must need nothing installed — an operator sets one
+    // variable. Constructing it here also proves the factory wiring: a driver
+    // that registered but threw on construction would pass a `listKinds` check.
+    expect(listSessionDriverKinds()).toContain('podman');
+    expect(createSessionDriver('podman').kind).toBe('podman');
+  });
+
+  it('selects podman end-to-end from .env, the file the shipped service reads', () => {
+    // The host service has no EnvironmentFile=, so `.env` is where a real
+    // install writes this. A selection that only honored process.env would
+    // leave every documented setup silently running docker.
+    writeEnv('NANOCLAW_RUNTIME_DRIVER=podman\n');
+    expect(createSessionDriver(configuredDriverKind({})).kind).toBe('podman');
+  });
+
   it('refuses a kind no driver is registered for, naming the setting, the value and what is installed', () => {
     // The message is the entire remediation an operator gets. Asserting its
     // shape — not just that something threw — is what keeps it actionable. The

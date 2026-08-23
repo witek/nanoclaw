@@ -9,6 +9,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { containerRuntimeBin } from '../src/container-runtime.js';
 import { log } from '../src/log.js';
 import { getLaunchdLabel, getSystemdUnit } from '../src/install-slug.js';
 import { writeUpgradeState } from '../src/upgrade-state.js';
@@ -254,9 +255,15 @@ function killOrphanedProcesses(projectRoot: string): void {
  * daemon (user@UID.service) keeps the old group list from login time.
  * Docker works in the terminal but not in the service context.
  *
+ * Docker-only by construction: the whole failure is about membership in the
+ * `docker` group, and rootless podman needs no group at all. Running the probe
+ * on a podman install could only produce a false positive pointing the operator
+ * at a group that has nothing to do with their runtime.
+ *
  * Only relevant on Linux with user-level systemd (not root, not macOS, not WSL nohup).
  */
 function checkDockerGroupStale(): boolean {
+  if (containerRuntimeBin() !== 'docker') return false;
   try {
     execSync('systemd-run --user --pipe --wait docker info', {
       stdio: 'pipe',

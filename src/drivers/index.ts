@@ -7,7 +7,7 @@
  * identity: features gate on `capabilities()`, never on `kind`.
  *
  * Selection is a registry, not a switch. Drivers self-register by kind; this
- * module pre-registers `docker`, the only realization that ships here. An
+ * module pre-registers `docker` and `podman`, the realizations that ship here. An
  * overlay adds its own with one `registerSessionDriver(...)` call and one
  * appended import — the same shape as the provider container-config barrel
  * (`src/providers/index.ts`) and the session-egress factory. Nothing outside
@@ -55,6 +55,7 @@ import {
 // Everything it pulls in registers before this module's body runs, which is the
 // whole reason the registry lives in its own module — see `driver-registry.ts`.
 import './installed.js';
+import { PODMAN_DRIVER_KIND, createPodmanDriver, podmanNetworkArgs } from './podman-driver.js';
 import { withSessionEvents, type SessionEventsDriver } from './session-events.js';
 import type { MountPolicy, SessionDriver, SessionSpec } from './types.js';
 
@@ -68,12 +69,12 @@ export function readSetting(key: (typeof SETTINGS)[number], env: NodeJS.ProcessE
 }
 
 /**
- * Docker's network topology, decided at spawn: the egress-lockdown network
- * when the flag is on (throws rather than spawning with open egress), else the
- * host-gateway mapping Linux needs to reach host services. Injected at
- * registration — the driver stays constructible without it in tests, and
- * composition never sees an argv-shaped network selection: `spec.network`
- * states the intent, this realizes it, and nothing rides between them.
+ * Network topology, decided at spawn: the egress-lockdown network when the flag
+ * is on (throws rather than spawning with open egress), else the host-gateway
+ * mapping Linux needs to reach host services. Injected at registration — the
+ * driver stays constructible without it in tests, and composition never sees an
+ * argv-shaped network selection: `spec.network` states the intent, this
+ * realizes it, and nothing rides between them.
  */
 function dockerNetworkArgs(spec: SessionSpec): string[] {
   if (ensureEgressNetwork()) {
@@ -86,6 +87,23 @@ function dockerNetworkArgs(spec: SessionSpec): string[] {
 registerSessionDriver(
   DEFAULT_DRIVER_KIND,
   (policy) => new DockerSessionDriver({ ...policy, networkArgsFor: dockerNetworkArgs }),
+);
+
+// Podman ships in-tree rather than as an overlay because it is not a second
+// realization — it is the same one with a different binary and a rootless
+// user-namespace mapping (see `podman-driver.ts`). The egress hooks are passed
+// in rather than imported there so the module stays free of this file's import
+// graph, which `egress-lockdown.ts` already sits inside.
+registerSessionDriver(PODMAN_DRIVER_KIND, (policy) =>
+  createPodmanDriver({
+    ...policy,
+    networkArgsFor: (spec) =>
+      podmanNetworkArgs(spec, {
+        ensure: ensureEgressNetwork,
+        args: egressNetworkArgs,
+        network: EGRESS_NETWORK,
+      }),
+  }),
 );
 
 export function configuredDriverKind(env: NodeJS.ProcessEnv = process.env): DriverKind {

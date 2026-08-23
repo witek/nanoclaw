@@ -66,6 +66,7 @@ import { runUninstallFlow } from './uninstall/flow.js';
 import { detectExistingInstall } from './uninstall/scan.js';
 import { detectRegisteredGroups, detectExistingDisplayName, readEnvKey } from './environment.js';
 import { pollHealth } from './onecli.js';
+import { containerRuntimeBin } from '../src/container-runtime.js';
 import { getLaunchdLabel, getSystemdUnit } from '../src/install-slug.js';
 import type { AgentGroup } from '../src/types.js';
 import { claudeCliAvailable, resolveTimezoneViaClaude } from './lib/tz-from-claude.js';
@@ -2021,6 +2022,10 @@ function detectExistingOnecli(): { version: string; apiHost: string } | null {
 function maybeReexecUnderSg(): void {
   if (process.env.NANOCLAW_REEXEC_SG === '1') return;
   if (process.platform !== 'linux') return;
+  // Docker-only: this repairs membership in the `docker` group, which rootless
+  // podman does not use. On a podman install the probe below would ask a
+  // runtime this host may not even spawn into.
+  if (containerRuntimeBin() !== 'docker') return;
   const info = spawnSync('docker', ['info'], { encoding: 'utf-8' });
   if (info.status === 0) return;
   const err = `${info.stderr ?? ''}\n${info.stdout ?? ''}`;
