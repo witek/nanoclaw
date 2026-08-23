@@ -93,7 +93,13 @@ describe('add-dashboard integration point (startDashboard)', () => {
   });
 
   it('posts a snapshot of the seeded state when DASHBOARD_SECRET is set', async () => {
-    await createAgentGroup({ id: 'ag-1', name: 'Test Agent', folder: 'test-agent', agent_provider: null, created_at: now() });
+    await createAgentGroup({
+      id: 'ag-1',
+      name: 'Test Agent',
+      folder: 'test-agent',
+      agent_provider: null,
+      created_at: now(),
+    });
 
     const dash = await startFakeDashboard();
     process.env.DASHBOARD_SECRET = 'test-secret';

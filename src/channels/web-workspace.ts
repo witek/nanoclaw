@@ -831,10 +831,7 @@ function resolveSkillPath(
  * and its `SKILL.md` description. Below that it is an ordinary directory
  * listing rooted at the skill.
  */
-export async function listSkills(
-  agentGroupId: string,
-  rawPath: string,
-): Promise<WorkspaceListing | WorkspaceFailure> {
+export async function listSkills(agentGroupId: string, rawPath: string): Promise<WorkspaceListing | WorkspaceFailure> {
   const group = await skillsGroupFolder(agentGroupId);
   if (!group.ok) return group;
 
