@@ -28,7 +28,7 @@
  * Wire protocol (JSON text frames, protocol version 13):
  *
  *   server → client
- *     { type: 'hello',        protocol, agents, conversations, capabilities, approvals, host }
+ *     { type: 'hello',        protocol, agents, conversations, capabilities, onecli, approvals, host }
  *     { type: 'conversation', conversation }          created or retitled
  *     { type: 'ack',          id, conversationId, timestamp }
  *     { type: 'message',      id, conversationId, role, text, timestamp, files? }
@@ -37,6 +37,7 @@
  *     { type: 'error',        error, conversationId? }
  *
  *     { type: 'control-result',   id, ok, data?, human?, error? }
+ *     { type: 'onecli-result',    id, ok, data?, error? }
  *     { type: 'approval',         approvalId, kind, title, question, options, … }
  *     { type: 'approval-result',  approvalId, ok, error? }
  *     { type: 'approval-settled', approvalId, kind, outcome, value?, userId? }
@@ -51,6 +52,7 @@
  *     { type: 'history', conversationId, beforeSeq?, limit? }  read the session DBs
  *     { type: 'list' }                                re-send agents + conversations
  *     { type: 'control', id, command, args? }         run an `ncl` command
+ *     { type: 'onecli',  id, command, args? }         read/modify the OneCLI vault
  *     { type: 'approval-response', approvalId, value }  answer a card
  *     { type: 'usage',   conversationId }             re-read one context window
  *     { type: 'stats' }                               token spend + 24h activity
@@ -72,9 +74,17 @@
  *
  * `control` frames are the whole admin CLI over this socket — the adapter runs
  * in the host process, so it dispatches them directly instead of routing an
- * operator request through an agent and an approval card. They are the one
- * frame type answered only to the socket that asked. See `web-control.ts` for
- * the caller-identity limitation that comes with it.
+ * operator request through an agent and an approval card. They are answered
+ * only to the socket that asked. See `web-control.ts` for the caller-identity
+ * limitation that comes with it.
+ *
+ * `onecli` frames are the same move for the credential vault: a closed catalog
+ * over the gateway's REST API, so the operator can see which agent may reach
+ * which credential and attach or detach a grant without a shell or the OneCLI
+ * console. It is a separate frame type from `control` because the gateway is a
+ * separate service — it can be down while the host is fine, and a client has to
+ * be able to tell those apart. Credential-bearing fields are blanked before
+ * anything leaves the host. See `web-onecli.ts`.
  *
  * Attachments ride as `files: [{ filename, size, url }]` on `message` frames
  * (and on history turns), in BOTH directions. The bytes are never in the
@@ -158,6 +168,7 @@ import {
   settleQuestion,
 } from './web-approvals.js';
 import { controlCapabilities, controlResultFrame, parseControlFrame, runControl } from './web-control.js';
+import { onecliInfo, onecliResultFrame, parseOneCLIFrame, runOneCLI } from './web-onecli.js';
 import { corsHeaders, handlePreflight, parseAllowedOrigins, resolveAllowedOrigin } from './web-cors.js';
 import { FILES_ROUTE, contentTypeFor, resolveStoredFile, storeOutboundFiles, type WebFileRef } from './web-files.js';
 import {
@@ -218,8 +229,13 @@ const USAGE_RETRY_MS = 1500;
  * 13 added `usage` / `stats` frames and `hello.host`. Additive; a client that
  *  ignores them loses nothing it had, but as with 9 it cannot feature-detect
  *  a frame type the server would otherwise reject, so the version is the
- *  signal. */
-const PROTOCOL_VERSION = 13;
+ *  signal.
+ * 14 added `onecli` / `onecli-result` frames and `hello.onecli`. Additive, and
+ *  as with 9 and 13 a client cannot feature-detect a frame type the server
+ *  would otherwise answer with `unknown frame type` — so the version is the
+ *  signal. `hello.onecli.configured` is the second half of it: an install
+ *  without a gateway still speaks 14, it just has nothing to offer. */
+const PROTOCOL_VERSION = 14;
 
 /**
  * The subprotocol the server selects on a successful upgrade, and the prefix of
@@ -434,6 +450,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // registry. A UI must be able to render "restart" only when it will
       // succeed; probing by attempting the action is not a substitute.
       capabilities: controlCapabilities(),
+      // The credential-vault menu, and whether there is a vault at all. A
+      // client hides the whole panel on `configured: false` rather than
+      // rendering actions that would every one of them fail.
+      onecli: onecliInfo(),
       // Cards still waiting for an answer, read from the DB on every connect.
       // A client that has been away — or is new to the tab — gets the same
       // set as one that watched them arrive.
@@ -1040,6 +1060,32 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
   }
 
   /**
+   * Run one OneCLI gateway operation for the client and answer it alone.
+   *
+   * Same shape as `handleControl` and for the same reasons — nothing awaited on
+   * the frame path, results correlated by `id`, a rejected promise still
+   * answered so no pending request can hang. The gateway call is bounded by its
+   * own timeout, so a wedged vault costs one slow result, not a stuck client.
+   */
+  function handleOneCLI(socket: WebSocket, frame: Record<string, unknown>): void {
+    const parsed = parseOneCLIFrame(frame);
+    if ('error' in parsed) {
+      send(socket, { type: 'error', error: parsed.error });
+      return;
+    }
+    void runOneCLI(parsed).then(
+      (res) => send(socket, onecliResultFrame(res)),
+      (err: unknown) =>
+        send(socket, {
+          type: 'onecli-result',
+          id: parsed.id,
+          ok: false,
+          error: { code: 'handler-error', message: err instanceof Error ? err.message : String(err) },
+        }),
+    );
+  }
+
+  /**
    * Answer a card.
    *
    * The click goes to `onAction`, which is the same door every other channel's
@@ -1122,6 +1168,8 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       send(socket, await helloFrame());
     } else if (frame.type === 'control') {
       handleControl(socket, frame as Record<string, unknown>);
+    } else if (frame.type === 'onecli') {
+      handleOneCLI(socket, frame as Record<string, unknown>);
     } else if (frame.type === 'approval-response') {
       await handleApprovalResponse(socket, frame as Record<string, unknown>);
     } else if (frame.type === 'usage') {

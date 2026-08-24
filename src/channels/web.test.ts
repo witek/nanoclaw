@@ -183,7 +183,7 @@ describe('web channel adapter', () => {
 
   it('offers the available agents and no conversations yet', async () => {
     const { client, hello } = await connected(port);
-    expect(hello).toMatchObject({ type: 'hello', protocol: 13, conversations: [] });
+    expect(hello).toMatchObject({ type: 'hello', protocol: 14, conversations: [] });
     expect(hello.agents).toEqual(
       expect.arrayContaining([
         { id: 'ag-nano', name: 'Nano' },
@@ -549,7 +549,7 @@ describe('web channel adapter auth', () => {
 
     const client = connect(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue('secret')}`]);
     await client.open;
-    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 13 });
+    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 14 });
     // The credential-bearing subprotocol must not come back in the 101 — the
     // server selects the plain one, or the token lands in a response header.
     expect(client.socket.protocol).toBe('nanoclaw');

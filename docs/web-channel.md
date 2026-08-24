@@ -6,8 +6,17 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **13**.
+Adapter source: `src/channels/web.ts`. Protocol version: **14**.
 
+> **New in protocol 14 — the credential vault.**
+> `onecli` frames reach the OneCLI gateway that decides which agent may use
+> which credential. A new agent is granted the vault's *secrets* and never its
+> *app connections*, so after connecting Gmail there is a step only the
+> operator can take — and until now it needed a shell or the OneCLI console.
+> The catalog reads the vault and attaches or detaches grants; `hello.onecli`
+> is the menu, and says whether this install has a gateway at all. See
+> [OneCLI frames](#onecli-frames).
+>
 > **New in protocol 13 — usage, cost and health.**
 > Four readings `ncl` has no resource for, so a `control` frame could never
 > reach them: how full an agent's context window is, what the tokens have
@@ -189,12 +198,13 @@ All frames are JSON text. Every frame that concerns a conversation carries
 
 | Frame | Payload | When |
 |---|---|---|
-| `hello` | `protocol`, `agents`, `conversations`, `capabilities`, `approvals` | Immediately on connect, and in reply to `list` |
+| `hello` | `protocol`, `agents`, `conversations`, `capabilities`, `onecli`, `approvals`, `host` | Immediately on connect, and in reply to `list` |
 | `conversation` | `conversation` | A conversation was created or retitled |
 | `ack` | `id`, `conversationId`, `timestamp` | Your message was accepted for routing |
 | `message` | `id`, `conversationId`, `role`, `text`, `timestamp`, `files?` | A turn in the conversation — `role` is `"user"` or `"agent"` |
 | `history` | `conversationId`, `turns`, `hasMore` | A page of transcript, oldest-first, in reply to `history`. Turns may carry `files` |
 | `control-result` | `id`, `ok`, `data`+`human?` or `error` | The result of one `control` frame — sent only to the socket that asked |
+| `onecli-result` | `id`, `ok`, `data` or `error` | The result of one `onecli` frame — sent only to the socket that asked |
 | `typing` | `conversationId`, `active`, `status?` | The agent is working |
 | `approval` | `approvalId`, `kind`, `title`, `question`, `options`, … | A decision is wanted — see [Cards](#cards) |
 | `approval-result` | `approvalId`, `ok`, `error?` | Your `approval-response` was accepted, or refused — sent only to the socket that answered |
@@ -213,6 +223,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `history` | `conversationId`, `beforeSeq?`, `limit?` | A page of transcript ending before `beforeSeq`. Omit `beforeSeq` for the most recent page. `limit` defaults to 100, capped at 500 |
 | `list` | — | Re-sends a `hello` frame |
 | `control` | `id`, `command`, `args?` | Runs an `ncl` command on the host — see [Control frames](#control-frames) |
+| `onecli` | `id`, `command`, `args?` | Reads or modifies the OneCLI credential vault — see [OneCLI frames](#onecli-frames) |
 | `approval-response` | `approvalId`, `value` | Answers a card. `value` is one of the `options` values it carried |
 | `usage` | `conversationId` | Re-read one conversation's context window now, instead of waiting for the next turn |
 | `stats` | — | Token spend + 24h activity. Walks every transcript, so ask when a panel opens, not on a timer |
@@ -223,7 +234,7 @@ All frames are JSON text. Every frame that concerns a conversation carries
 // hello
 {
   "type": "hello",
-  "protocol": 12,
+  "protocol": 14,
   "agents": [ { "id": "ag-1786727838061-xmi3e4", "name": "Nano" } ],
   "conversations": [
     {
@@ -238,6 +249,16 @@ All frames are JSON text. Every frame that concerns a conversation carries
     { "name": "groups-list", "description": "List agent groups.", "resource": "groups", "access": "open" },
     { "name": "groups-restart", "description": "Restart an agent group's containers.", "resource": "groups", "access": "approval" }
   ],
+  "onecli": {                     // the credential vault — see OneCLI frames
+    "configured": true,           // false = no gateway on this host; hide the panel
+    "url": "http://127.0.0.1:10254",
+    "commands": [
+      { "name": "agents-list", "description": "Gateway agents, each annotated with the NanoClaw agent group behind it.",
+        "resource": "agents", "mutates": false, "args": [] },
+      { "name": "grants-attach-connection", "description": "Give an agent an app connection. …",
+        "resource": "grants", "mutates": true, "args": ["agentId", "connectionId", "allow?", "ask?"] }
+    ]
+  },
   "approvals": [],  // cards still waiting for an answer — see Cards
   "host": {
     "assistantName": "Nano",
@@ -497,6 +518,107 @@ Two consequences worth designing around:
 - **Nothing prompts before a destructive command.** `roles-grant`,
   `groups-delete` and anything with `--rebuild` execute on arrival. If your UI
   exposes them, put the confirmation in the UI — the host will not.
+
+## OneCLI frames
+
+The second non-chat thing on this socket. A `onecli` frame talks to the
+**OneCLI gateway** — the credential vault and HTTPS proxy that decides which
+agent may use which credential:
+
+```jsonc
+// client → server
+{ "type": "onecli", "id": "v-3", "command": "agents-list" }
+
+// server → client
+{
+  "type": "onecli-result", "id": "v-3", "ok": true,
+  "data": [
+    {
+      "id": "8060f8dc-…", "identifier": "ag-1786727838061-xmi3e4",
+      "accessToken": "[redacted]",
+      "agentGroup": { "id": "ag-1786727838061-xmi3e4", "name": "Nano" }
+    }
+  ]
+}
+```
+
+**What the gap is.** When NanoClaw spawns an agent group it creates one gateway
+agent for it (`identifier` = the agent group id) and attaches every vault
+**secret** — but never an **app connection**, deliberately: a secret is a key
+for a host the agent was always meant to reach, while a connection is standing
+access to somebody's Google account. So the moment an operator connects Gmail,
+there is a step only they can take, and the only places to take it were a shell
+(`onecli agents grants attach-connection`) or the OneCLI console on another
+port. Until they do, the agent gets `401 … credentials exist in OneCLI but this
+agent does not have access`.
+
+**`hello.onecli` is the menu**, and the first thing to read is
+`configured`. An install that never ran `/init-onecli` has no gateway; render
+nothing rather than a panel whose every action fails. `url` points at the
+OneCLI console for the things deliberately absent below. Each command entry is
+`{ name, description, resource, mutates, args }`; `args` names its arguments
+with `?` on the optional ones, and `mutates: true` marks the four that change
+vault state — **nothing prompts before them**, so put the confirmation in your
+UI.
+
+The catalog:
+
+| Command | Args | What |
+|---|---|---|
+| `health` | — | Gateway liveness and version |
+| `counts` | — | Resource counts for the project |
+| `agents-list` | — | Gateway agents, each annotated with `agentGroup` |
+| `agents-grants` | `agentId` | One agent's attached connections and secrets |
+| `secrets-list` | — | Vault secrets: names, types, host patterns |
+| `apps-list` | — | Apps, config status, connections |
+| `connections-list` | — | App connections with their OAuth scopes |
+| `vaults-list` | — | External vault connections (1Password, …) |
+| `app-permissions` | `provider`, `agentId?` | What the published policy allows for one app, per tool |
+| `grants-attach-secret` | `agentId`, `secretId` | Give an agent a secret |
+| `grants-detach-secret` | `agentId`, `secretId` | Take it away |
+| `grants-attach-connection` | `agentId`, `connectionId`, `allow?`, `ask?` | Give an agent an app connection |
+| `grants-detach-connection` | `agentId`, `connectionId` | Take it away |
+
+`agentId` is the gateway's own uuid from `agents-list`, **not** the NanoClaw
+agent group id — `agentGroup.id` on that row is how you go the other way.
+
+Attaching a connection with neither `allow` nor `ask` grants **full access** to
+every tool the app has. Naming either scopes the grant: listed tools are
+allowed or held for approval, and everything unlisted is blocked. Tool ids come
+from `app-permissions`:
+
+```jsonc
+{ "type": "onecli", "id": "v-9", "command": "grants-attach-connection",
+  "args": { "agentId": "8060f8dc-…", "connectionId": "a73fae8d-…",
+            "allow": ["search_messages", "get_message"], "ask": ["send_message"] } }
+```
+
+A grant takes effect immediately — the gateway resolves credentials per
+request, so no container restart is needed.
+
+Notes for the client:
+
+- **Credentials never reach you.** `GET /v1/agents` returns each agent's
+  gateway bearer token in plaintext; `onecli agents list` prints it and this
+  does not. Known credential keys (`accessToken`, `apiKey`, `value`,
+  `clientSecret`, …) come back as `"[redacted]"`, with `null` preserved as
+  `null` so "has no token" stays distinguishable from "has one you may not
+  see". The structure is otherwise untouched.
+- **Why it is not a `control` frame.** The gateway is a separate service. It
+  can be down while the host is fine, and you have to be able to tell
+  "NanoClaw refused" from "the vault is unreachable" — hence
+  `transport-error`, and hence a frame type of its own. Everything else about
+  the contract is identical to `control`: `id`-correlated, unicast, results
+  unordered, a failure is always a result and never a dropped frame.
+- **The catalog is closed.** There is no argv passthrough — `command` is one of
+  the advertised names (or the words you would type, `"grants attach-secret"`,
+  joined with dashes). Creating secrets, configuring OAuth apps and authorizing
+  connections are **not** here: they involve credential values and browser
+  redirects, and belong in the console at `hello.onecli.url`.
+- **Same authority caveat as control frames.** Every `onecli` frame runs with
+  the host's own gateway credentials. Attaching a connection here hands an
+  agent standing access to a real account, so the
+  one-trusted-operator-on-loopback assumption is load-bearing here too.
 
 ## Cards
 
@@ -987,6 +1109,8 @@ the failure belongs to a conversation. The exact strings:
 | `delivery to agent failed` | The router threw; the message was not routed |
 | `control frame requires a command` | `control` with no `command` string |
 | `control args must be an object` | `control` whose `args` is an array or a scalar |
+| `onecli frame requires a command` | `onecli` with no `command` string |
+| `onecli args must be an object` | `onecli` whose `args` is an array or a scalar |
 | `stats unavailable` | The `stats` collection threw — the readings are best-effort and never fail a session |
 
 A `control` frame that parses but fails is answered with a `control-result`
@@ -998,6 +1122,18 @@ carrying `ok: false` and an `error` object, not with an `error` frame:
 | `invalid-args` | The command rejected its flags; the message carries the usage block |
 | `forbidden` | The guard denied the action |
 | `handler-error` | The command ran and failed (not found, constraint, exception) |
+
+An `onecli` frame that parses but fails is answered the same way, with an
+`onecli-result` carrying `ok: false`. It uses the same codes plus one more,
+because the gateway is a service that can be down on its own:
+
+| `error.code` | Cause |
+|---|---|
+| `unknown-command` | Not in `hello.onecli.commands` |
+| `invalid-args` | A required argument missing, or the wrong type |
+| `forbidden` | The gateway answered 401/403 — the host's `ONECLI_API_KEY` is wrong or absent |
+| `handler-error` | The gateway answered another 4xx/5xx; the message carries its text |
+| `transport-error` | No gateway configured on this host, or it could not be reached |
 
 The HTTP routes answer with a status code and a JSON `{ "error": ... }` body
 instead of an `error` frame:
