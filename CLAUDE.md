@@ -214,6 +214,40 @@ Four types of skills. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full taxono
 
 Before creating a PR, adding a skill, or preparing any contribution, you MUST read [CONTRIBUTING.md](CONTRIBUTING.md). It covers accepted change types, the four skill types and their guidelines, `SKILL.md` format rules, and the pre-submission checklist.
 
+## Before Committing
+
+Check whether the change affects the **running system**. If it does, bring it live and verify it *before* committing — a commit is not the deliverable, a working install is.
+
+| Changed | To bring live |
+|---|---|
+| `src/**` (host) | `pnpm run build`, then restart the service — the unit runs `dist/index.js`, so an unbuilt change is invisible no matter how green the tests are |
+| `src/db/migrations/**` | Same — migrations run at host startup |
+| `container/agent-runner/**`, `container/Dockerfile` | `./container/build.sh`, then `ncl groups restart --id <group-id> --rebuild` |
+| `container/skills/**`, `groups/**` | Mounted at spawn — the next container start picks them up; `ncl groups restart` to see it now |
+| `.env`, service files | Restart the service |
+| `docs/**`, `*.test.ts`, `CLAUDE.md`, `.claude/skills/**` | Nothing. Commit directly |
+
+Resolve the service unit rather than assuming its name — installs are slug-scoped:
+
+```bash
+# Linux (systemd)
+systemctl --user list-units --type=service | grep -i nanoclaw
+systemctl --user restart nanoclaw-v2-<slug>
+
+# macOS (launchd)
+launchctl kickstart -k gui/$(id -u)/com.nanoclaw
+```
+
+**A local commit trips the upgrade tripwire.** The host refuses to start when `data/upgrade-state.json` does not match HEAD's commit and tree — it is there to catch a raw `git pull`, and it cannot tell that apart from your own commit. So commit first, then re-stamp the marker, then restart:
+
+```bash
+pnpm exec tsx scripts/upgrade-state.ts set    # stamps the current HEAD
+```
+
+Otherwise the service crash-loops with `Upgrade tripwire: install not on the sanctioned path` and the circuit breaker backs off.
+
+Then verify: the service is `active`, `logs/nanoclaw.error.log` shows no crash loop, and — when the change touches routing, delivery or a channel — a real round trip through it. If bringing it live fails, fix it; do not leave a broken host running.
+
 ## PR Hygiene
 
 Before creating a PR, run these checks:
