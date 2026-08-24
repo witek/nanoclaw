@@ -25,10 +25,10 @@
  *
  * Self-registers on import.
  *
- * Wire protocol (JSON text frames, protocol version 12):
+ * Wire protocol (JSON text frames, protocol version 13):
  *
  *   server → client
- *     { type: 'hello',        protocol, agents, conversations, capabilities, approvals }
+ *     { type: 'hello',        protocol, agents, conversations, capabilities, approvals, host }
  *     { type: 'conversation', conversation }          created or retitled
  *     { type: 'ack',          id, conversationId, timestamp }
  *     { type: 'message',      id, conversationId, role, text, timestamp, files? }
@@ -41,6 +41,9 @@
  *     { type: 'approval-result',  approvalId, ok, error? }
  *     { type: 'approval-settled', approvalId, kind, outcome, value?, userId? }
  *
+ *     { type: 'usage',  conversationId, agentGroupId, provider, supported, … }
+ *     { type: 'stats',  host, tokens, activity }
+ *
  *   client → server
  *     { type: 'new',     agentGroupId, title? }       mint a conversation
  *     { type: 'message', conversationId, text, uploadIds? }
@@ -49,6 +52,8 @@
  *     { type: 'list' }                                re-send agents + conversations
  *     { type: 'control', id, command, args? }         run an `ncl` command
  *     { type: 'approval-response', approvalId, value }  answer a card
+ *     { type: 'usage',   conversationId }             re-read one context window
+ *     { type: 'stats' }                               token spend + 24h activity
  *
  * Cards — approval holds and the agent's own questions — are the second thing
  * this socket carries that is not chat. They render from an `approval` frame,
@@ -56,6 +61,14 @@
  * sees, because the same row can also be answered from Telegram or `ncl`. The
  * open set comes back on `hello`: a card can outlive the tab it appeared in.
  * See `web-approvals.ts`.
+ *
+ * `usage` and `stats` are the readings `ncl` has no resource for: how full an
+ * agent's context window is, what the tokens have cost, and how busy the last
+ * day was. A `usage` frame broadcasts after every agent turn, because that is
+ * exactly when the number changes and a client should not have to poll for it.
+ * `stats` is unicast and on demand — it walks every transcript, so it is paid
+ * for when a panel opens, never on a timer. See `web-usage.ts`, and note that
+ * both are honestly empty for a provider that writes no transcript.
  *
  * `control` frames are the whole admin CLI over this socket — the adapter runs
  * in the host process, so it dispatches them directly instead of routing an
@@ -122,6 +135,7 @@ import path from 'path';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { getAllAgentGroups, getAgentGroup } from '../db/agent-groups.js';
+import { findSession } from '../db/sessions.js';
 import {
   createMessagingGroup,
   createMessagingGroupAgent,
@@ -156,6 +170,14 @@ import {
 } from './web-uploads.js';
 import { readHistory } from './web-history.js';
 import {
+  collectActivity,
+  collectTokenUsage,
+  hostInfo,
+  readContextWindow,
+  resolveSessionProvider,
+  type ContextWindow,
+} from './web-usage.js';
+import {
   MAX_WORKSPACE_WRITE_BYTES,
   WORKSPACE_ROUTE,
   deleteWorkspaceFile,
@@ -173,6 +195,10 @@ import type { ChannelAdapter, ChannelDefaults, ChannelSetup, InboundMessage, Out
 const HISTORY_LIMIT_DEFAULT = 100;
 const HISTORY_LIMIT_MAX = 500;
 
+/** How long to wait before re-reading a transcript that had not moved yet.
+ *  One retry, not a poll — see `lastUsageStamp`. */
+const USAGE_RETRY_MS = 1500;
+
 /** Bumped only on a breaking frame-shape change, so the client can refuse.
  *  8 dropped `?token=` auth: the credential is a header or a subprotocol now.
  *  9 added `control` frames and `hello.capabilities` — additive on the wire,
@@ -188,8 +214,12 @@ const HISTORY_LIMIT_MAX = 500;
  *  `approval-result`, `approval-settled`) and `hello.approvals`. Additive on
  *  the wire, but a client that ignores them now leaves real approvals
  *  unanswered where before the host dropped them — so the version is how it
- *  knows to render them. */
-const PROTOCOL_VERSION = 12;
+ *  knows to render them.
+ * 13 added `usage` / `stats` frames and `hello.host`. Additive; a client that
+ *  ignores them loses nothing it had, but as with 9 it cannot feature-detect
+ *  a frame type the server would otherwise reject, so the version is the
+ *  signal. */
+const PROTOCOL_VERSION = 13;
 
 /**
  * The subprotocol the server selects on a successful upgrade, and the prefix of
@@ -408,6 +438,11 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // A client that has been away — or is new to the tab — gets the same
       // set as one that watched them arrive.
       approvals: await openCardFrames(),
+      // Host liveness, including which OTHER adapters are actually running. A
+      // client rendering Telegram conversations has no other way to learn that
+      // the Telegram adapter failed to start, and would show a dead channel as
+      // a live one.
+      host: hostInfo(),
     };
   }
 
@@ -491,6 +526,85 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
     if (files && files.length > 0) frame.files = files;
     broadcast(frame);
     return id;
+  }
+
+  // ── Usage ──
+
+  /**
+   * The transcript stamp last broadcast for a conversation, so a push that
+   * would repeat itself can retry instead.
+   *
+   * The race this closes: the provider writes its transcript during the turn,
+   * the container writes `messages_out` when the turn ends, and the host
+   * delivers from there. Those are different files with no ordering between
+   * them, so the reading taken the instant a reply is delivered is USUALLY the
+   * turn that produced it and occasionally the one before. One retry is enough
+   * in practice; a client that wants certainty asks for a `usage` frame.
+   */
+  const lastUsageStamp = new Map<string, string>();
+
+  /** Resolve a conversation to its session and read the context window. */
+  async function usageFrame(conversationId: string): Promise<Record<string, unknown> | null> {
+    const mg = (await getMessagingGroupsByChannel(CHANNEL)).find((m) => m.platform_id === conversationId);
+    if (!mg) return null;
+    // threads: false, session_mode 'shared' — a conversation has one session.
+    const session = await findSession(mg.id, null);
+    if (!session) return null; // created but never messaged: no container yet
+
+    const provider = await resolveSessionProvider(session.agent_group_id, session.agent_provider);
+    const reading: ContextWindow | null = readContextWindow(session.agent_group_id, session.id, provider);
+    if (!reading) return null;
+    return { type: 'usage', conversationId, agentGroupId: session.agent_group_id, ...reading };
+  }
+
+  /**
+   * Broadcast a conversation's context window, retrying once if the transcript
+   * has not moved since the last push (see `lastUsageStamp`).
+   *
+   * Failure here is never allowed to touch delivery: the reply is the product,
+   * the gauge beside it is not, so everything is caught and logged at debug.
+   */
+  function broadcastUsage(conversationId: string, retry = true): void {
+    void usageFrame(conversationId)
+      .then((frame) => {
+        if (!frame) return;
+        const stamp = typeof frame.timestamp === 'string' ? frame.timestamp : '';
+        if (retry && stamp && lastUsageStamp.get(conversationId) === stamp) {
+          setTimeout(() => broadcastUsage(conversationId, false), USAGE_RETRY_MS).unref?.();
+          return;
+        }
+        if (stamp) lastUsageStamp.set(conversationId, stamp);
+        broadcast(frame);
+      })
+      .catch((err) => log.debug('Web usage broadcast failed', { conversationId, err }));
+  }
+
+  /** A client asked for one conversation's reading. Unicast — it asked. */
+  async function handleUsage(socket: WebSocket, conversationId: unknown): Promise<void> {
+    if (typeof conversationId !== 'string' || !conversations.has(conversationId)) {
+      send(socket, { type: 'error', error: 'unknown conversationId' });
+      return;
+    }
+    const frame = await usageFrame(conversationId);
+    // No reading is a legitimate answer — a conversation with no turns yet —
+    // so it is a `usage` frame with nothing in it, not an error.
+    send(socket, frame ?? { type: 'usage', conversationId, supported: true });
+  }
+
+  /** Token spend and 24h activity. Unicast, on demand: this walks transcripts
+   *  and every session DB, which is not something to broadcast on a timer. */
+  async function handleStats(socket: WebSocket): Promise<void> {
+    try {
+      send(socket, {
+        type: 'stats',
+        host: hostInfo(),
+        tokens: await collectTokenUsage(),
+        activity: collectActivity(),
+      });
+    } catch (err) {
+      log.warn('Web stats failed', { err });
+      send(socket, { type: 'error', error: 'stats unavailable' });
+    }
   }
 
   /**
@@ -1010,6 +1124,10 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       handleControl(socket, frame as Record<string, unknown>);
     } else if (frame.type === 'approval-response') {
       await handleApprovalResponse(socket, frame as Record<string, unknown>);
+    } else if (frame.type === 'usage') {
+      await handleUsage(socket, frame.conversationId);
+    } else if (frame.type === 'stats') {
+      await handleStats(socket);
     } else {
       send(socket, { type: 'error', error: `unknown frame type: ${String(frame.type)}` });
     }
@@ -1205,7 +1323,11 @@ function createWebAdapter(opts: WebAdapterOptions): ChannelAdapter {
       // the frame lands finds the bytes already there.
       const files = message.files?.length ? storeOutboundFiles(id, message.files) : [];
 
-      return push(platformId, 'agent', id, text, files);
+      const delivered = push(platformId, 'agent', id, text, files);
+      // After the turn, not before: the context reading only changes when the
+      // agent speaks. Fire-and-forget — delivery does not wait on a gauge.
+      broadcastUsage(platformId);
+      return delivered;
     },
 
     async setTyping(platformId: string, _threadId: string | null, status?: string): Promise<void> {

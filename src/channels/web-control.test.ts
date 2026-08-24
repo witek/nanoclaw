@@ -128,7 +128,7 @@ describe('web channel control frames', () => {
   }
 
   it('advertises the command registry in hello.capabilities', async () => {
-    expect(hello.protocol).toBe(12);
+    expect(hello.protocol).toBe(13);
     const caps = hello.capabilities as Array<{ name: string; description: string; resource?: string; access: string }>;
     expect(caps.length).toBeGreaterThan(10);
     const listGroups = caps.find((c) => c.name === 'groups-list');

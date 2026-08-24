@@ -183,13 +183,53 @@ describe('web channel adapter', () => {
 
   it('offers the available agents and no conversations yet', async () => {
     const { client, hello } = await connected(port);
-    expect(hello).toMatchObject({ type: 'hello', protocol: 12, conversations: [] });
+    expect(hello).toMatchObject({ type: 'hello', protocol: 13, conversations: [] });
     expect(hello.agents).toEqual(
       expect.arrayContaining([
         { id: 'ag-nano', name: 'Nano' },
         { id: 'ag-scout', name: 'Scout' },
       ]),
     );
+    client.socket.close();
+  });
+
+  it('carries host liveness on hello, including other adapters', async () => {
+    const { client, hello } = await connected(port);
+    expect(hello.host).toMatchObject({
+      assistantName: expect.any(String),
+      uptime: expect.any(Number),
+      adapters: expect.any(Array),
+    });
+    client.socket.close();
+  });
+
+  it('answers a stats frame with host, tokens and 24 hourly buckets', async () => {
+    const { client } = await connected(port);
+    client.socket.send(JSON.stringify({ type: 'stats' }));
+
+    const frame = await client.next();
+    expect(frame).toMatchObject({ type: 'stats' });
+    expect(frame.host).toMatchObject({ assistantName: expect.any(String) });
+    expect((frame.tokens as { totals: unknown }).totals).toMatchObject({ requests: expect.any(Number) });
+    expect(frame.activity).toHaveLength(24);
+    client.socket.close();
+  });
+
+  it('answers a usage frame for a conversation with no turns yet, rather than erroring', async () => {
+    const { client } = await connected(port);
+    const id = await newConversation(client, 'ag-nano', 'Fresh');
+    client.socket.send(JSON.stringify({ type: 'usage', conversationId: id }));
+
+    // No session exists until the first message routes, so there is no reading
+    // to give — an empty `usage` frame, not an error.
+    expect(await client.next()).toEqual({ type: 'usage', conversationId: id, supported: true });
+    client.socket.close();
+  });
+
+  it('rejects a usage frame for a conversation it does not know', async () => {
+    const { client } = await connected(port);
+    client.socket.send(JSON.stringify({ type: 'usage', conversationId: 'c-nope' }));
+    expect(await client.next()).toMatchObject({ type: 'error', error: 'unknown conversationId' });
     client.socket.close();
   });
 
@@ -509,7 +549,7 @@ describe('web channel adapter auth', () => {
 
     const client = connect(`ws://127.0.0.1:${port}`, ['nanoclaw', `bearer.${bearerValue('secret')}`]);
     await client.open;
-    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 12 });
+    expect(await client.next()).toMatchObject({ type: 'hello', protocol: 13 });
     // The credential-bearing subprotocol must not come back in the 101 — the
     // server selects the plain one, or the token lands in a response header.
     expect(client.socket.protocol).toBe('nanoclaw');

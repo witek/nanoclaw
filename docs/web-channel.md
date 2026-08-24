@@ -6,8 +6,17 @@ alongside Telegram, Slack and the rest — same routing, same sessions, same
 agents. This page is for whoever is building that UI. You do not need to know
 anything else about NanoClaw to use it.
 
-Adapter source: `src/channels/web.ts`. Protocol version: **12**.
+Adapter source: `src/channels/web.ts`. Protocol version: **13**.
 
+> **New in protocol 13 — usage, cost and health.**
+> Four readings `ncl` has no resource for, so a `control` frame could never
+> reach them: how full an agent's context window is, what the tokens have
+> cost, how busy the last day was, and whether the host's other adapters are
+> actually running. A `usage` frame is pushed after every agent turn;
+> `hello.host` carries liveness; a `stats` frame serves the rest on demand.
+> Everything is honestly empty for a provider that writes no transcript. See
+> [Usage and stats](#usage-and-stats).
+>
 > **New in protocol 12 — approval cards.**
 > When the host needs a human decision — an agent asked to restart a container,
 > install a package, use a credential — it raises a card. Until now this
@@ -190,6 +199,8 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `approval` | `approvalId`, `kind`, `title`, `question`, `options`, … | A decision is wanted — see [Cards](#cards) |
 | `approval-result` | `approvalId`, `ok`, `error?` | Your `approval-response` was accepted, or refused — sent only to the socket that answered |
 | `approval-settled` | `approvalId`, `kind`, `outcome`, `value?`, `userId?` | That card is closed. Broadcast: it may have been answered elsewhere |
+| `usage` | `conversationId`, `agentGroupId`, `provider`, `supported`, `model?`, `contextTokens?`, `maxContext?`, `usagePercent?`, … | How full that conversation's context window is. Broadcast after every agent turn, and in reply to `usage` |
+| `stats` | `host`, `tokens`, `activity` | Token spend and 24h message activity, in reply to `stats` — sent only to the socket that asked |
 | `error` | `error`, `conversationId?` | A frame was rejected |
 
 ### Client → server
@@ -203,6 +214,8 @@ All frames are JSON text. Every frame that concerns a conversation carries
 | `list` | — | Re-sends a `hello` frame |
 | `control` | `id`, `command`, `args?` | Runs an `ncl` command on the host — see [Control frames](#control-frames) |
 | `approval-response` | `approvalId`, `value` | Answers a card. `value` is one of the `options` values it carried |
+| `usage` | `conversationId` | Re-read one conversation's context window now, instead of waiting for the next turn |
+| `stats` | — | Token spend + 24h activity. Walks every transcript, so ask when a panel opens, not on a timer |
 
 ### Shapes
 
@@ -225,9 +238,22 @@ All frames are JSON text. Every frame that concerns a conversation carries
     { "name": "groups-list", "description": "List agent groups.", "resource": "groups", "access": "open" },
     { "name": "groups-restart", "description": "Restart an agent group's containers.", "resource": "groups", "access": "approval" }
   ],
-  "approvals": []   // cards still waiting for an answer — see Cards
+  "approvals": [],  // cards still waiting for an answer — see Cards
+  "host": {
+    "assistantName": "Nano",
+    "uptime": 84213,               // seconds since the host process started
+    "adapters": [                  // every channel the host knows about
+      { "channelType": "web",      "isLive": true,  "isRegistered": true },
+      { "channelType": "telegram", "isLive": false, "isRegistered": true }
+    ]
+  }
 }
 ```
+
+`host.adapters` is the only place a client learns that a channel it is showing
+conversations for is **not actually running** — `isRegistered: true` with
+`isLive: false` is an adapter that is installed but failed to start. Messages
+to those conversations will not be delivered anywhere.
 
 `conversation` frames wrap a single object of that same conversation shape
 under a `conversation` key.
@@ -851,6 +877,98 @@ re-stamped from their template. A write here would be discarded by the next
 spawn. To change what a group's agent knows, edit `instructions.prepend.md` and
 `memory/` in the workspace scope, or change the skill in the NanoClaw checkout.
 
+## Usage and stats
+
+Four numbers, none of which `ncl` has a resource for — so unlike almost
+everything else on this socket, they are not reachable through a
+[control frame](#control-frames) and have their own frames.
+
+### The context window
+
+A `usage` frame says how full one conversation's context window is. It is
+**pushed after every agent turn**, because that is exactly when it changes:
+
+```jsonc
+{
+  "type": "usage",
+  "conversationId": "c-1787139552093-ymww7d",
+  "agentGroupId": "ag-1786727838061-xmi3e4",
+  "provider": "claude",
+  "supported": true,
+  "model": "claude-opus-5",
+  "contextTokens": 168000,   // fresh input + cache read + cache creation
+  "outputTokens": 812,
+  "cacheReadTokens": 160000,
+  "cacheCreationTokens": 2000,
+  "maxContext": 200000,
+  "usagePercent": 84,
+  "timestamp": "2026-08-24T11:04:19.221Z"   // as the transcript stamped it
+}
+```
+
+**`contextTokens` is the sum, not `input_tokens`.** What the model had to read
+on its last turn is the fresh input plus both halves of the cache; the input
+count alone on a cached turn is a tiny number that would render as ~1%.
+
+**`supported: false` means the reading does not exist, not that it is zero.**
+The number is recovered from the provider's own transcript, and only Claude
+writes one. A group on `opencode` or `codex` gets `{ "provider": "codex",
+"supported": false }` with no numeric fields at all. Render that as "not
+available for codex" — a 0% gauge would be a lie.
+
+**`maxContext` and `usagePercent` can be `null`** when the model is not one the
+host has a context size for. Same rule: show "unknown", not a percentage
+against a guessed denominator.
+
+**An empty frame — `{ "type": "usage", "conversationId", "supported": true }` —
+means there is nothing to read yet.** A conversation that has been created but
+never messaged has no session and no transcript.
+
+You can also ask, rather than wait:
+
+```jsonc
+{ "type": "usage", "conversationId": "c-…" }
+```
+
+which answers to your socket alone. Worth doing on tab focus: the pushed frame
+reflects the last turn recorded in the transcript, and the transcript and the
+reply arrive through different files with no ordering between them, so a push
+is occasionally one turn behind (the adapter retries once on its own).
+
+### Spend and activity
+
+A `stats` frame carries the rest. It is **on demand and unicast** — it walks
+every transcript and every session DB, so ask for it when a panel opens, not on
+a timer:
+
+```jsonc
+// → { "type": "stats" }
+{
+  "type": "stats",
+  "host": { "assistantName": "Nano", "uptime": 84213, "adapters": [ … ] },
+  "tokens": {
+    "totals":  { "requests": 1841, "inputTokens": 90210, "outputTokens": 51188,
+                 "cacheReadTokens": 18400000, "cacheCreationTokens": 992000 },
+    "byModel": { "claude-opus-5": { "requests": 1204, … } },
+    "byGroup": { "ag-1786…": { "name": "Nano", "requests": 1204, … } },
+    "unsupported": [ { "agentGroupId": "ag-178…", "name": "Scout", "provider": "codex" } ]
+  },
+  "activity": [
+    { "hour": "2026-08-23T12", "inbound": 4, "outbound": 6 },
+    …                                          // 24 buckets, oldest first
+  ]
+}
+```
+
+**`tokens.unsupported` is the caption for the gap.** Groups listed there
+contribute nothing to `totals`, `byModel` or `byGroup` — not because they were
+free, but because their provider leaves no transcript to count. A spend UI that
+omits them implies those agents cost nothing.
+
+**`activity` hours are local, not UTC** (`"YYYY-MM-DDTHH"` in the host's
+timezone), because they are chart labels a human reads. It counts every session
+on every channel, not just this one's conversations.
+
 ## Errors
 
 `error` frames carry a human-readable `error` string, and `conversationId` when
@@ -863,12 +981,13 @@ the failure belongs to a conversation. The exact strings:
 | `unknown agentGroupId — pick one from hello.agents` | `new` with a bad agent |
 | `conversation could not be created` | The messaging group write failed |
 | `unknown conversationId — send { type: "new" } first` | `message` for a conversation that does not exist |
-| `unknown conversationId` | `rename` or `history` for a conversation that does not exist |
+| `unknown conversationId` | `rename`, `history` or `usage` for a conversation that does not exist |
 | `text or files required` | `message` with neither text nor resolvable `uploadIds` |
 | `title required` | `rename` with empty/whitespace title |
 | `delivery to agent failed` | The router threw; the message was not routed |
 | `control frame requires a command` | `control` with no `command` string |
 | `control args must be an object` | `control` whose `args` is an array or a scalar |
+| `stats unavailable` | The `stats` collection threw — the readings are best-effort and never fail a session |
 
 A `control` frame that parses but fails is answered with a `control-result`
 carrying `ok: false` and an `error` object, not with an `error` frame:
